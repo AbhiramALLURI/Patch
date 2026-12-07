@@ -1,0 +1,25 @@
+name: Verify Patch
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  scripted-cycle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - run: python -m unittest discover -s tests -v
+      - run: docker build -t patch-verifier:local .
+      - run: patch-harness runs/repair --docker
+      - run: patch-harness runs/interruption --docker --interrupt-once
+      - name: Repair exhaustion preserves both diffs
+        run: |
+          status=0
+          patch-harness runs/exhausted --docker --never-fix || status=$?
+          test "$status" -eq 1
+          python -c 'import json; from pathlib import Path; p=Path("runs/exhausted"); r=json.loads((p/"run.json").read_text()); assert r["stop_reason"]=="repair_budget_exhausted"; assert len(r["candidates"])==2; assert all((p/c["diff"]).is_file() for c in r["candidates"])'

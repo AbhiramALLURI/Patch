@@ -1,5 +1,6 @@
 """Trusted, built-in FastAPI fixture and scripted candidate generator."""
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from .isolation import require_image, run_checks
 from .run import Outcome, Verification, execute
 
 TASK = "Accept page_size values from 1 through 100 inclusive."
@@ -57,7 +59,18 @@ def git(repo: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
     )
 
 
-def run_demo(output: Path, *, never_fix: bool = False, interrupt_once: bool = False):
+def run_demo(
+    output: Path,
+    *,
+    never_fix: bool = False,
+    interrupt_once: bool = False,
+    docker_image: str | None = None,
+    edit: Callable[[str, str, Verification | None], str] | None = None,
+):
+    if edit is not None and docker_image is None:
+        raise ValueError("Model proposals require the Docker verifier")
+    if docker_image is not None:
+        require_image(docker_image)
     with TemporaryDirectory(prefix="patch-demo-") as temp:
         root = Path(temp)
         source = root / "source"
@@ -73,9 +86,13 @@ def run_demo(output: Path, *, never_fix: bool = False, interrupt_once: bool = Fa
             bounds = "ge=1"
             if feedback and not never_fix:
                 bounds = "ge=1, le=100"
-            (source / "app.py").write_text(
-                SOURCE.replace("Query(20)", f"Query(20, {bounds})"), encoding="utf-8"
+            app = source / "app.py"
+            revised = (
+                edit(TASK, app.read_text(encoding="utf-8"), feedback)
+                if edit is not None
+                else SOURCE.replace("Query(20)", f"Query(20, {bounds})")
             )
+            app.write_text(revised, encoding="utf-8")
             return git(source, "diff", "--no-ext-diff", "--binary", base, "--", "app.py",
                        check=True).stdout
 
@@ -92,13 +109,25 @@ def run_demo(output: Path, *, never_fix: bool = False, interrupt_once: bool = Fa
                     applied = git(work, "apply", "--index", "-", input=diff)
                     if applied.returncode:
                         return Verification(Outcome.APPLY_FAILED, applied.stderr.decode(errors="replace"))
-                    checked = subprocess.run(
-                        [sys.executable, "-c", CHECKS], cwd=work, capture_output=True,
-                        text=True, timeout=15,
-                    )
+                    if docker_image is None:
+                        checked = subprocess.run(
+                            [sys.executable, "-B", "-c", CHECKS], cwd=work,
+                            capture_output=True, text=True, timeout=15,
+                        )
+                    else:
+                        checked = run_checks(work, CHECKS, docker_image)
                     if checked.returncode:
-                        return Verification(Outcome.EVALUATOR_ERROR, checked.stderr)
+                        outcome = (
+                            Outcome.EVALUATOR_ERROR
+                            if docker_image and checked.returncode in (125, 126, 127)
+                            else Outcome.CHECK_FAILED
+                        )
+                        return Verification(outcome, checked.stderr[-4000:])
                     failures = json.loads(checked.stdout)
+                    if not isinstance(failures, list) or any(
+                        not isinstance(item, str) for item in failures
+                    ):
+                        raise ValueError("Expected a JSON list of check failures")
                     if failures:
                         return Verification(Outcome.CHECK_FAILED, "\n".join(failures))
                     return Verification(Outcome.PASSED, "All pagination checks passed")

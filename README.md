@@ -33,7 +33,33 @@ The other two cases exit with code 0 when verification passes.
    run.json with the base commit, candidate digests, verification attempts, and
    stop reason.
 
-The CLI accepts only the built-in fixture. It executes the trusted fixture on the
-local host using a subprocess and a temporary checkout. The fixture and evaluator
-are owned by this project. Container isolation and model integration are follow-up
-work before supporting user-supplied repositories or generated code.
+## Verify in Docker
+
+```sh
+docker build -t patch-verifier:local .
+uv run patch-harness runs/docker-repair --docker
+```
+
+Docker runs the checks with a read-only root filesystem and one read-only
+mount containing only the candidate's `app.py`. It runs as an unprivileged user
+with networking disabled and CPU, memory, process, and time limits. Patch
+creates fresh inputs per verification and removes a timed-out container. The
+host runs Git and saves the artifacts. The local subprocess remains available
+for the built-in scripted proposer.
+
+## Use a Bedrock model
+
+```sh
+uv sync --extra bedrock
+uv run patch-harness runs/model-repair --model-id "$PATCH_MODEL_ID" --region ap-south-1
+```
+
+Set `PATCH_MODEL_ID` to a Converse-compatible model or inference profile you
+can invoke. Use your configured AWS credentials on the host. The model flag
+requires the Docker verifier and sends only the fixture source, task, and
+available failure details to Bedrock. Patch parses the returned Python,
+writes it to the fixture, and asks Git to produce the diff.
+
+This remains a single-file demo. The checks and candidate share a Python
+process inside Docker, so the reported result is intended for quality
+evaluation of a proposal, rather than a tamper-proof verdict.
