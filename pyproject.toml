@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patch-harness"
+version = "0.1.0"
+description = "A deterministic first slice of the Patch coding-agent harness"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.115,<1", "httpx>=0.28,<1"]
+
+[project.scripts]
+patch-harness = "patch_harness.__main__:main"
+
+[tool.setuptools]
+packages = ["patch_harness"]
