@@ -190,3 +190,17 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Avoid ambiguous strategy selection and preserve the existing model verification isolation requirement.
 - **Options considered:** Silently prioritize one strategy.
 - **Consequences:** Callers must select one strategy explicitly.
+
+## D-026: Treat empty diffs as no-change observations
+- **Date:** 2026-12-12
+- **Decision:** Skip Git patch application for empty bytes and verify the clean baseline.
+- **Why:** Unchanged code may already satisfy the task; an empty diff is not inherently an error.
+- **Options considered:** Reject empty diffs in the proposer or diff generator.
+- **Consequences:** Existing verification outcomes remain unchanged for now.
+
+## D-027: Verify requirement satisfaction before reporting existing implementation
+- **Date:** 2026-12-12
+- **Decision:** Require relevant verification evidence before concluding that unchanged code satisfies a task.
+- **Why:** Neither an empty diff nor a model claim proves correctness.
+- **Options considered:** Trust the model's assessment.
+- **Consequences:** Empty candidates now reach verification; explicit already_satisfied reporting is deferred.
