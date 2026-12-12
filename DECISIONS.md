@@ -106,3 +106,31 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Decision:** Reject empty responses and validate stripped source using ast.parse; append a newline.
 - **Why:** Detect malformed source without executing it.
 - **Consequences:** Syntax does not establish functional correctness; response cleaning is deferred.
+
+## D-013: Deterministic diff generation
+- **Date:** 2026-12-12
+- **Decision:** Use Python difflib for single-file unified diffs.
+- **Why:** Deterministic, lightweight, no LLM or subprocess required.
+- **Options considered:** Native Git subprocess; LLM-generated diff.
+- **Consequences:** Repository-level changes and unusual file formats remain out of scope.
+
+## D-014: Independent diff function
+- **Date:** 2026-12-12
+- **Decision:** Implement generate_diff as a separate pure function.
+- **Why:** No retained state or external dependencies are needed.
+- **Options considered:** Class-based generator; integration into CandidateGenerator.
+- **Consequences:** Independently testable without Ollama or Docker.
+
+## D-015: Diff output contract
+- **Date:** 2026-12-12
+- **Decision:** Return UTF-8 encoded bytes.
+- **Why:** Compatible with the existing runner and candidate hashing.
+- **Options considered:** Return strings and encode in the runner.
+- **Consequences:** Identical sources return empty bytes.
+
+## D-016: Initial text file scope
+- **Date:** 2026-12-12
+- **Decision:** Require nonempty source strings to end in a newline.
+- **Why:** Avoid malformed patches from missing final newlines.
+- **Options considered:** Implement missing-newline handling immediately.
+- **Consequences:** Only ordinary existing text files with trusted relative paths are supported initially; path validation, unusual line endings and broader file operations are deferred.
