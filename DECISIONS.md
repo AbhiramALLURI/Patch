@@ -169,3 +169,24 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Prevent blind retries that ignore verification feedback.
 - **Options considered:** Ignore feedback and regenerate.
 - **Consequences:** A repair request currently ends the run with proposal_error; intelligent repair remains unsupported.
+
+## D-022: Reuse pagination verification
+- **Date:** 2026-12-12
+- **Decision:** Keep existing pagination fixture and checks for initial LLM integration.
+- **Why:** Isolate changes to candidate generation.
+- **Options considered:** Introduce dynamic tests simultaneously.
+- **Consequences:** Verification remains fixture-specific.
+
+## D-023: Inject proposer factory into demo
+- **Date:** 2026-12-12
+- **Decision:** Accept an optional factory receiving task, relative path and baseline source and returning the runner callback.
+- **Why:** Reuse existing fixture setup, runner and verifier without duplicating logic.
+- **Options considered:** Separate integration script; refactor fixture setup.
+- **Consequences:** Existing scripted and Bedrock modes remain available; CLI wiring is deferred.
+
+## D-025: Guard proposal strategy selection
+- **Date:** 2026-12-12
+- **Decision:** Reject conflicting edit/never_fix options with an injected proposer and require Docker for injected proposals.
+- **Why:** Avoid ambiguous strategy selection and preserve the existing model verification isolation requirement.
+- **Options considered:** Silently prioritize one strategy.
+- **Consequences:** Callers must select one strategy explicitly.
