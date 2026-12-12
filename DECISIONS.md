@@ -134,3 +134,38 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Avoid malformed patches from missing final newlines.
 - **Options considered:** Implement missing-newline handling immediately.
 - **Consequences:** Only ordinary existing text files with trusted relative paths are supported initially; path validation, unusual line endings and broader file operations are deferred.
+
+## D-017: Separate LLM proposer
+- **Date:** 2026-12-12
+- **Decision:** Compose candidate and diff generators in a separate proposer.
+- **Why:** Preserve separation of responsibilities.
+- **Options considered:** Direct runner integration.
+- **Consequences:** Components remain independently testable.
+
+## D-018: Preserve runner contract
+- **Date:** 2026-12-12
+- **Decision:** Keep the existing propose callback signature.
+- **Why:** Decouple orchestration from model generation.
+- **Options considered:** Modify the runner.
+- **Consequences:** Existing runner and verifier remain unchanged.
+
+## D-019: Incremental integration
+- **Date:** 2026-12-12
+- **Decision:** Implement initial generation before repair.
+- **Why:** Validate each stage independently.
+- **Options considered:** Implement the complete loop together.
+- **Consequences:** Runner wiring and feedback-aware generation are deferred.
+
+## D-020: Closure-based proposer
+- **Date:** 2026-12-12
+- **Decision:** Capture generation inputs in a closure.
+- **Why:** Satisfy the existing callable contract without changing the runner.
+- **Options considered:** Callable class.
+- **Consequences:** Inference is deferred until the returned callback is invoked.
+
+## D-021: Explicit unsupported repair
+- **Date:** 2026-12-12
+- **Decision:** Reject non-None verification feedback with NotImplementedError.
+- **Why:** Prevent blind retries that ignore verification feedback.
+- **Options considered:** Ignore feedback and regenerate.
+- **Consequences:** A repair request currently ends the run with proposal_error; intelligent repair remains unsupported.
