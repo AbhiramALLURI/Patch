@@ -66,8 +66,11 @@ def run_demo(
     interrupt_once: bool = False,
     docker_image: str | None = None,
     edit: Callable[[str, str, Verification | None], str] | None = None,
+    proposer_factory: Callable[[str, str, str], Callable[[Verification | None], bytes]] | None = None,
 ):
-    if edit is not None and docker_image is None:
+    if proposer_factory is not None and (edit is not None or never_fix):
+        raise ValueError("Choose one proposal strategy")
+    if (edit is not None or proposer_factory is not None) and docker_image is None:
         raise ValueError("Model proposals require the Docker verifier")
     if docker_image is not None:
         require_image(docker_image)
@@ -136,4 +139,11 @@ def run_demo(
             except (OSError, subprocess.CalledProcessError, ValueError) as exc:
                 return Verification(Outcome.EVALUATOR_ERROR, str(exc))
 
-        return execute(base_commit=base, task=TASK, output=output, propose=propose, verify=verify)
+        # Build the injected callback from the same baseline used by verification.
+        selected_proposer = (
+            proposer_factory(TASK, "app.py", SOURCE)
+            if proposer_factory is not None
+            else propose
+        )
+        return execute(base_commit=base, task=TASK, output=output,
+                       propose=selected_proposer, verify=verify)
