@@ -66,3 +66,43 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Decision:** Disable thinking and use temperature zero initially.
 - **Why:** Reduce response variability and avoid handling separate thinking output.
 - **Consequences:** Coding quality may benefit from thinking; revisit during evaluation. Temperature zero does not guarantee determinism.
+
+## D-008: Local development model
+- **Date:** 2026-12-12
+- **Context:** Qwen3 8B inference was too slow for local iteration.
+- **Options considered:** Qwen3 1.7B; larger local models; hosted inference.
+- **Decision:** Select Qwen3 1.7B explicitly for local development; retain configurable adapter defaults.
+- **Why:** Measured response time improved from 650.91s to 19.63s in single-run benchmarks.
+- **Consequences:** Lower coding capability may require stronger models for evaluation.
+
+## D-009: Complete-file generation
+- **Date:** 2026-12-12
+- **Context:** Convert coding tasks into candidate changes.
+- **Options considered:** Complete source; direct unified diffs; structured edits.
+- **Decision:** Generate complete modified Python source initially.
+- **Why:** Simplify model output and allow deterministic diff generation later.
+- **Consequences:** Higher token usage for large files; diff generation is deferred.
+
+## D-010: Candidate generator separation
+- **Date:** 2026-12-12
+- **Context:** Introduce task-specific prompting without coupling to Ollama.
+- **Options considered:** Separate generator; generation logic inside adapter.
+- **Decision:** Use CandidateGenerator with an injected ChatModel.
+- **Why:** Separate application prompting from provider communication and enable fake-model testing.
+- **Consequences:** Runner integration remains a separate step.
+
+## D-011: JSON user prompts
+- **Date:** 2026-12-12
+- **Context:** Communicate task and source distinctly.
+- **Options considered:** JSON serialization; plain-text templates.
+- **Decision:** Serialize task and source as JSON.
+- **Why:** Make input field boundaries explicit.
+- **Consequences:** JSON input does not enforce output format or prevent prompt injection.
+
+## D-012: Strict syntax validation
+- **Date:** 2026-12-12
+- **Context:** Model responses may contain prose, Markdown or invalid Python.
+- **Options considered:** Reject malformed output; automatically clean or repair it; accept raw output.
+- **Decision:** Reject empty responses and validate stripped source using ast.parse; append a newline.
+- **Why:** Detect malformed source without executing it.
+- **Consequences:** Syntax does not establish functional correctness; response cleaning is deferred.
