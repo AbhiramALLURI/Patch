@@ -109,9 +109,12 @@ def run_demo(
                     work = Path(checkout)
                     git(work, "clone", "--no-local", "--no-checkout", str(source), ".", check=True)
                     git(work, "checkout", "--detach", base, check=True)
-                    applied = git(work, "apply", "--index", "-", input=diff)
-                    if applied.returncode:
-                        return Verification(Outcome.APPLY_FAILED, applied.stderr.decode(errors="replace"))
+                    # An empty diff represents an unchanged baseline.
+                    # Verify it without attempting to apply a patch.
+                    if diff:
+                        applied = git(work, "apply", "--index", "-", input=diff)
+                        if applied.returncode:
+                            return Verification(Outcome.APPLY_FAILED, applied.stderr.decode(errors="replace"))
                     if docker_image is None:
                         checked = subprocess.run(
                             [sys.executable, "-B", "-c", CHECKS], cwd=work,
