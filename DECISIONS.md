@@ -204,3 +204,10 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Neither an empty diff nor a model claim proves correctness.
 - **Options considered:** Trust the model's assessment.
 - **Consequences:** Empty candidates now reach verification; explicit already_satisfied reporting is deferred.
+
+## D-031: Determine already_satisfied at the runner level
+- **Date:** 2026-12-13
+- **Decision:** Set the run stop reason to `already_satisfied` when an empty candidate passes verification.
+- **Why:** The runner combines candidate changes and verification evidence while the verifier remains reusable.
+- **Options considered:** Add a verifier outcome or introduce a separate run outcome enum.
+- **Consequences:** Verification remains `passed`; only the run conclusion changes. Satisfaction is limited to the requirements covered by the checks. Baseline verification before generation is deferred.
