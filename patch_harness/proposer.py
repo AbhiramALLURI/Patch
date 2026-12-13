@@ -12,23 +12,21 @@ def create_llm_proposer(
     source: str,
 ) -> Callable[[Verification | None], bytes]:
 
+    current = source
+
     def propose(feedback: Verification | None) -> bytes:
-
-        # Intelligent repair will be implemented separately.
-        if feedback is not None:
-            raise NotImplementedError(
-                "Verification-driven repair is not implemented"
-            )
-
-        modified = generator.generate(
+        nonlocal current
+        current = generator.generate(
             task=task,
-            source=source,
+            source=current,
+            file_path=file_path,
+            verification_feedback=feedback.detail if feedback else None,
         )
 
         return generate_diff(
             file_path=file_path,
             original=source,
-            modified=modified,
+            modified=current,
         )
 
     return propose

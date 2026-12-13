@@ -46,3 +46,29 @@ def require_image(image: str) -> None:
         raise ValueError(f"Docker is unavailable: {exc}") from exc
     if result.returncode:
         raise ValueError(f"Cannot load verifier image {image}: {result.stderr.strip()}")
+
+
+def run_repository_check(
+    work: Path, check_dir: Path, argv: list[str], image: str, timeout: int,
+) -> subprocess.CompletedProcess:
+    """Run a check against a clean snapshot of the committed repository."""
+    name = f"patch-verify-{uuid4().hex}"
+    command = [
+        "docker", "run", "--rm", "--name", name, "--pull=never",
+        "--network=none", "--read-only", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges", "--user=65534:65534",
+        "--pids-limit=64", "--memory=512m", "--cpus=1", "--log-driver=none",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
+        "--env", "PYTHONPATH=/workspace", "--env", "PYTHONDONTWRITEBYTECODE=1",
+        "--mount", f"type=bind,source={work},target=/workspace,readonly",
+        "--mount", f"type=bind,source={check_dir},target=/checks,readonly",
+        "--workdir", "/workspace", "--entrypoint", argv[0], "--", image, *argv[1:],
+    ]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        try:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise

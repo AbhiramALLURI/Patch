@@ -23,10 +23,15 @@ class CandidateGenerator:
     def __init__(self, model: ChatModel):
         self.model = model
 
-    def generate(self, task: str, source: str) -> str:
+    def generate(
+        self, task: str, source: str, *, file_path: str = "",
+        verification_feedback: str | None = None,
+    ) -> str:
         user_prompt = json.dumps({
             "task": task,
-            "source": source
+            "file_path": file_path,
+            "source": source,
+            "verification_feedback": verification_feedback,
         })
 
         response = self.model.generate(

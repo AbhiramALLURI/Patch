@@ -211,3 +211,15 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The runner combines candidate changes and verification evidence while the verifier remains reusable.
 - **Options considered:** Add a verifier outcome or introduce a separate run outcome enum.
 - **Consequences:** Verification remains `passed`; only the run conclusion changes. Satisfaction is limited to the requirements covered by the checks. Baseline verification before generation is deferred.
+
+## D-032: Run a caller-supplied acceptance check before model inference
+- **Date:** 2026-12-13
+- **Decision:** On repository runs, the runner executes the optional acceptance check at Git HEAD before generating a candidate. Regression checks run against candidates.
+- **Why:** Only task-specific evidence can justify skipping implementation. Regression commands remain usable on their own.
+- **Consequences:** A baseline assertion failure becomes the initial model feedback. A passing baseline stops the run before inference. Other baseline errors stop the run with diagnostics.
+
+## D-033: Keep the local repository workflow focused on one tracked Python file
+- **Date:** 2026-12-13
+- **Decision:** Reuse the existing Ollama source editor and diff builder. Verify each candidate in an isolated copy of the same commit and record the accepted diff in the report.
+- **Why:** Full-file generation fits the existing model interface and lets the runner rebuild a candidate diff for each attempt without changing the target checkout.
+- **Consequences:** The CLI needs a repository-relative Python file and caller-provided checks. Multi-file edits and model-authored checks are future capabilities.

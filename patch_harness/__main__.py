@@ -1,13 +1,18 @@
 import argparse
 from pathlib import Path
+import shlex
+import subprocess
 
 from .bedrock import bedrock_editor
 from .demo import run_demo
 from .isolation import DEFAULT_IMAGE
+from .model import OllamaChatModel
+from .repository import run_repository
+from .run import Run
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run the trusted Patch pagination demo")
+    parser = argparse.ArgumentParser(description="Generate and verify a Python patch, or run the built-in demo")
     parser.add_argument("output", type=Path, help="New directory for run.json and the candidate diffs")
     parser.add_argument("--never-fix", action="store_true", help="Demonstrate repair exhaustion")
     parser.add_argument("--interrupt-once", action="store_true", help="Simulate a runner interruption")
@@ -15,7 +20,44 @@ def main() -> int:
     parser.add_argument("--image", default=DEFAULT_IMAGE, help="Local Docker verifier image")
     parser.add_argument("--model-id", help="Bedrock model or inference profile ID")
     parser.add_argument("--region", help="AWS region for Bedrock")
+    parser.add_argument("--repo", type=Path, help="Local Git repository to patch at HEAD")
+    parser.add_argument("--file", help="Tracked Python file to edit, relative to the repository")
+    parser.add_argument("--task", help="Requested change")
+    parser.add_argument("--acceptance", type=Path, help="Trusted Python check for the full task")
+    parser.add_argument("--regression", help="Regression command within the verifier image")
+    parser.add_argument("--ollama-model", help="Local Ollama model (default: qwen3:8b)")
+    parser.add_argument("--ollama-url", help="Ollama server URL (default: http://localhost:11434)")
+    parser.add_argument("--check-timeout", type=int, help="Seconds per Docker check (default: 60)")
     args = parser.parse_args()
+    if args.repo is not None:
+        if not args.file or not args.task:
+            parser.error("--repo requires --file and --task")
+        if args.model_id or args.region or args.never_fix or args.interrupt_once:
+            parser.error("Bedrock and simulation flags are only available in demo mode")
+        try:
+            regression = shlex.split(args.regression) if args.regression else []
+            run = run_repository(
+                repo=args.repo, file_path=args.file, task=args.task, output=args.output,
+                image=args.image, acceptance=args.acceptance, regression=regression,
+                model=OllamaChatModel(
+                    model=args.ollama_model or "qwen3:8b",
+                    base_url=args.ollama_url or "http://localhost:11434",
+                ),
+                timeout=args.check_timeout if args.check_timeout is not None else 60,
+            )
+        except FileExistsError:
+            parser.error(f"Output directory already exists: {args.output}")
+        except subprocess.CalledProcessError as exc:
+            parser.error(exc.stderr.decode(errors="replace").strip())
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            parser.error(str(exc))
+        return report(run, args.output)
+    if any(value is not None for value in (
+        args.file, args.task, args.acceptance, args.regression, args.ollama_model,
+        args.ollama_url, args.check_timeout,
+    )):
+        parser.error("Repository run options require --repo")
+
     if args.model_id and args.never_fix:
         parser.error("--never-fix is only available for the scripted proposer")
     edit = None
@@ -41,11 +83,19 @@ def main() -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    return report(run, args.output)
+
+
+def report(run: Run, output: Path) -> int:
+    if run.baseline is not None:
+        print(f"Baseline: {run.baseline.outcome}")
     for candidate in run.candidates:
         outcomes = ", ".join(result.outcome for result in candidate.verification)
         print(f"{candidate.diff}: {outcomes}")
-    print(f"{run.stop_reason} — {args.output / 'run.json'}")
-    return 0 if run.stop_reason == "passed" else 1
+    if run.accepted_diff:
+        print(f"Verified diff: {output / run.accepted_diff}")
+    print(f"{run.stop_reason} — {output / 'run.json'}")
+    return 0 if run.stop_reason in {"passed", "already_satisfied"} else 1
 
 
 if __name__ == "__main__":

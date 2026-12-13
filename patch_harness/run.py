@@ -13,6 +13,7 @@ class Outcome(StrEnum):
     CHECK_FAILED = "check_failed"
     APPLY_FAILED = "apply_failed"
     RUNNER_INTERRUPTED = "runner_interrupted"
+    NO_CHANGE = "no_change"
     EVALUATOR_ERROR = "evaluator_error"
 
 
@@ -35,6 +36,8 @@ class Run:
     task: str
     candidates: list[Candidate] = field(default_factory=list)
     stop_reason: str = "running"
+    baseline: Verification | None = None
+    accepted_diff: str | None = None
 
 
 def execute(
@@ -44,6 +47,8 @@ def execute(
     output: Path,
     propose: Callable[[Verification | None], bytes],
     verify: Callable[[bytes], Verification],
+    baseline_check: Callable[[], Verification] | None = None,
+    allow_empty_success: bool = True,
 ) -> Run:
     """Run one original proposal, with one repair and one runner retry."""
     output.mkdir(parents=True, exist_ok=False)
@@ -57,6 +62,18 @@ def execute(
         pending.replace(output / "run.json")
 
     persist()
+    if baseline_check is not None:
+        run.baseline = baseline_check()
+        if run.baseline.outcome != Outcome.CHECK_FAILED:
+            run.stop_reason = (
+                "already_satisfied"
+                if run.baseline.outcome == Outcome.PASSED
+                else run.baseline.outcome
+            )
+            persist()
+            return run
+        feedback = run.baseline
+
     while True:
         try:
             diff = propose(feedback)
@@ -89,9 +106,10 @@ def execute(
         elif result.outcome == Outcome.RUNNER_INTERRUPTED:
             run.stop_reason = "runner_retry_budget_exhausted"
         elif result.outcome == Outcome.PASSED and not diff:
-            # The unchanged baseline satisfies the verification checks.
-            run.stop_reason = "already_satisfied"
+            run.stop_reason = "already_satisfied" if allow_empty_success else Outcome.NO_CHANGE
         else:
             run.stop_reason = result.outcome
+            if result.outcome == Outcome.PASSED:
+                run.accepted_diff = filename
         persist()
         return run

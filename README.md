@@ -1,9 +1,71 @@
 # Patch
 
-Patch is a cloud-native harness for AI coding agents. This first slice runs a
-scripted repair cycle against a built-in FastAPI fixture using Python 3.12 and Git.
+Patch generates reviewable Python changes with local Ollama and verifies them in
+Docker. The repository CLI targets one existing, tracked Python file at Git HEAD.
 
-## Run
+## Run against a repository
+
+Install Python 3.12 or later, Git, Docker, uv, and Ollama. Start Docker and Ollama,
+then prepare the Python verifier image and a model:
+
+```sh
+uv sync
+docker build -t patch-verifier:local .
+ollama pull qwen3:8b
+```
+
+The bundled image includes FastAPI and HTTPX. Use `--image` for a local image
+with your repository's dependencies preinstalled. On macOS with Colima, the
+active Docker context must be able to bind-mount your home directory.
+
+For a repository with `app.py` exposing `GET /items`, save the following
+acceptance check as `/tmp/check_pagination.py`. Adapt the import and route to
+your repository.
+
+```python
+from fastapi.testclient import TestClient
+from app import app
+
+with TestClient(app) as client:
+    for size, expected in [(0, 422), (1, 200), (100, 200), (101, 422)]:
+        result = client.get("/items", params={"page_size": size})
+        assert result.status_code == expected, (size, expected, result.status_code)
+```
+
+```sh
+uv run patch-harness runs/pagination \
+  --repo /path/to/repository --file app.py \
+  --task "Enforce page_size 1 through 100 inclusive on GET /items" \
+  --acceptance /tmp/check_pagination.py --ollama-model qwen3:8b
+```
+
+Provide an acceptance check, a regression command, or both. For example,
+`--regression "python -m unittest discover -s tests"` runs the repository
+suite in the verifier image. Commands run without a shell. Checks use exit
+status 0 for success and 1 for failing assertions. Other exit statuses indicate
+verification errors. For Python acceptance scripts, Patch distinguishes
+assertions from ordinary exceptions such as missing dependencies.
+
+- A passing acceptance check at HEAD produces `already_satisfied` without
+  calling Ollama. The acceptance script should cover the entire request.
+- When the baseline fails an assertion, Patch sends the failure to the model.
+  A failed candidate can trigger one repair. Every candidate is applied to the
+  same recorded commit and checked in a fresh Docker run.
+- Regression-only runs skip the baseline. A passing suite verifies only the
+  behavior it exercises. An empty candidate produces `no_change`.
+- The report records the base commit, baseline result, candidate attempts, and
+  accepted diff filename. Check logs and candidate diffs are saved alongside
+  `run.json`. Only `passed` and `already_satisfied` exit with status 0.
+
+Review the accepted diff, confirm the target checkout matches the report's
+base commit, then use `git apply --check /absolute/path/to/candidate-N.diff`
+followed by `git apply /absolute/path/to/candidate-N.diff` to apply it.
+Patch uses only committed source and leaves the target checkout untouched.
+Acceptance tests are supplied by the caller and mounted separately from the
+candidate snapshot. The test and application still run in the same Docker
+sandbox.
+
+## Run the built-in demo
 
 ```sh
 uv sync
@@ -60,6 +122,6 @@ requires the Docker verifier and sends only the fixture source, task, and
 available failure details to Bedrock. Patch parses the returned Python,
 writes it to the fixture, and asks Git to produce the diff.
 
-This remains a single-file demo. The checks and candidate share a Python
+The Bedrock integration remains a single-file demo. The checks and candidate share a Python
 process inside Docker, so the reported result is intended for quality
 evaluation of a proposal, rather than a tamper-proof verdict.
