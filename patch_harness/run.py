@@ -88,6 +88,9 @@ def execute(
             run.stop_reason = "repair_budget_exhausted"
         elif result.outcome == Outcome.RUNNER_INTERRUPTED:
             run.stop_reason = "runner_retry_budget_exhausted"
+        elif result.outcome == Outcome.PASSED and not diff:
+            # The unchanged baseline satisfies the verification checks.
+            run.stop_reason = "already_satisfied"
         else:
             run.stop_reason = result.outcome
         persist()
