@@ -5,10 +5,10 @@ from collections.abc import Callable, Sequence
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
-from typing import Literal
+from typing import Literal, cast
 from urllib.error import URLError
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, ToolException, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
@@ -19,6 +19,7 @@ from .model import OllamaChatModel
 MAX_FILE_BYTES = 32_768
 MAX_SEARCH_MATCHES = 20
 MAX_DIRECTORY_ENTRIES = 40
+MAX_TOOL_CALLS_PER_TURN = 3
 
 
 class RuntimeState(MessagesState):
@@ -142,29 +143,44 @@ def run_read_only(
         reply = model(state["messages"], tools)
         if reply.invalid_tool_calls:
             raise ValueError("The model returned an invalid tool call")
-        if len(reply.tool_calls) > 1:
-            raise ValueError("This runtime supports one tool call per model turn")
         return {"messages": [reply], "model_turns": state["model_turns"] + 1}
 
-    def next_node(state: RuntimeState) -> Literal["tools", "__end__"]:
+    def next_node(state: RuntimeState) -> Literal["tools", "reject_batch", "__end__"]:
         reply = state["messages"][-1]
-        # Execute the tool only when a model turn remains to consume its result.
-        if isinstance(reply, AIMessage) and reply.tool_calls and state["model_turns"] < max_model_turns:
-            return "tools"
-        return END
+        # Process tool requests only when a model turn remains to consume the results.
+        if not isinstance(reply, AIMessage) or not reply.tool_calls or state["model_turns"] >= max_model_turns:
+            return END
+        if len(reply.tool_calls) > MAX_TOOL_CALLS_PER_TURN:
+            return "reject_batch"
+        return "tools"
+
+    def reject_batch(state: RuntimeState) -> dict:
+        reply = cast(AIMessage, state["messages"][-1])
+        # Answer every call ID so the model can continue with a complete tool transcript.
+        return {"messages": [
+            ToolMessage(
+                content=f"Batch skipped. Retry with at most {MAX_TOOL_CALLS_PER_TURN} tool calls in one turn.",
+                name=call["name"], tool_call_id=call["id"], status="error",
+            )
+            for call in reply.tool_calls
+        ]}
 
     graph = StateGraph(RuntimeState)
     graph.add_node("model", ask_model)
     graph.add_node("tools", ToolNode(tools, handle_tool_errors=(ToolException,)))
+    graph.add_node("reject_batch", reject_batch)
     graph.add_edge(START, "model")
     graph.add_conditional_edges("model", next_node)
     graph.add_edge("tools", "model")
+    graph.add_edge("reject_batch", "model")
 
     result = graph.compile().invoke(
         {
             "messages": [
                 SystemMessage(content=(
-                    "Answer the task using evidence from the repository. Use one tool per turn. "
+                    "Answer the task using evidence from the repository. "
+                    f"You may issue up to {MAX_TOOL_CALLS_PER_TURN} independent tool calls per turn. "
+                    "If one call needs the result of another, wait until the next turn to issue it. "
                     "Use list_repository when you need to understand the layout or find a starting directory. "
                     "search_repository matches exact text. Search for one likely code identifier, "
                     "route, or short code fragment. Translate phrases into code spelling when useful "

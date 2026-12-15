@@ -272,3 +272,10 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The model can orient itself without loading a recursive file list. Stable offsets let it continue through wide directories.
 - **Options considered:** Return a recursive list of tracked paths or build a repository symbol map first.
 - **Consequences:** Listing, search, and file reads share the same snapshot. The model chooses which directories to explore.
+
+## D-041: Allow bounded batches of read-only tools
+- **Date:** 2026-12-15
+- **Decision:** Allow up to three independent tool calls per model turn. Return an error for each requested call in an oversized batch so the model can retry.
+- **Why:** The model can explore multiple leads in one turn while the runtime controls how many tools execute.
+- **Options considered:** Require single calls or execute every requested call.
+- **Consequences:** This replaces the single-call limit in D-036. Calls that depend on previous tool output still need a later model turn.
