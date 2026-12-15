@@ -18,6 +18,7 @@ from .model import OllamaChatModel
 
 MAX_FILE_BYTES = 32_768
 MAX_SEARCH_MATCHES = 20
+MAX_DIRECTORY_ENTRIES = 40
 
 
 class RuntimeState(MessagesState):
@@ -45,6 +46,41 @@ def run_read_only(
         return result.stdout
 
     commit = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+
+    @tool
+    def list_repository(path: str = ".", offset: int = 0) -> str:
+        """List one directory at the starting commit. Omit path for the root or use next_offset to continue."""
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or ".." in relative.parts or "\x00" in path:
+            raise ToolException("Provide a repository-relative directory path without parent traversal")
+        if offset < 0:
+            raise ToolException("Provide a nonnegative directory offset")
+
+        tree = f"{commit}:{relative.as_posix()}" if relative.parts else commit
+        try:
+            output = git("ls-tree", "-z", "--full-tree", tree)
+        except subprocess.CalledProcessError as exc:
+            raise ToolException("Path does not name a directory at the starting commit") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ToolException("Git timed out while listing the directory") from exc
+
+        # NUL-delimited records preserve filenames containing tabs or newlines.
+        records = output.split(b"\x00")[:-1]
+        end = offset + MAX_DIRECTORY_ENTRIES
+        entry_types = {b"040000": "directory", b"120000": "symlink", b"160000": "submodule"}
+        entries = []
+        for record in records[offset:end]:
+            metadata, name = record.split(b"\t", 1)
+            mode = metadata.split(b" ", 1)[0]
+            entries.append({
+                "path": (relative / name.decode("utf-8", errors="surrogateescape")).as_posix(),
+                "type": entry_types.get(mode, "file"),
+            })
+        return json.dumps({
+            "directory": relative.as_posix(),
+            "entries": entries,
+            "next_offset": end if end < len(records) else None,
+        })
 
     @tool
     def read_file(path: str) -> str:
@@ -100,7 +136,7 @@ def run_read_only(
             offset = line_end + 1
         return json.dumps({"matches": matches, "truncated": offset < len(output)})
 
-    tools = (search_repository, read_file)
+    tools = (list_repository, search_repository, read_file)
 
     def ask_model(state: RuntimeState) -> dict:
         reply = model(state["messages"], tools)
@@ -129,6 +165,7 @@ def run_read_only(
             "messages": [
                 SystemMessage(content=(
                     "Answer the task using evidence from the repository. Use one tool per turn. "
+                    "Use list_repository when you need to understand the layout or find a starting directory. "
                     "search_repository matches exact text. Search for one likely code identifier, "
                     "route, or short code fragment. Translate phrases into code spelling when useful "
                     "(for example, 'request timeout' suggests 'request_timeout' or 'timeout'). "

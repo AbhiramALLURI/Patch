@@ -265,3 +265,10 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** A live run repeated natural-language terms and reached the turn limit without reading any file.
 - **Options considered:** Increase the turn budget or expand queries in the search tool.
 - **Consequences:** The model remains responsible for selecting search terms. The original pagination question can be rerun unchanged.
+
+## D-040: List one repository directory at a time
+- **Date:** 2026-12-15
+- **Decision:** Use `git ls-tree` at the starting commit and page the entries of the requested directory.
+- **Why:** The model can orient itself without loading a recursive file list. Stable offsets let it continue through wide directories.
+- **Options considered:** Return a recursive list of tracked paths or build a repository symbol map first.
+- **Consequences:** Listing, search, and file reads share the same snapshot. The model chooses which directories to explore.
