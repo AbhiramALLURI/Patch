@@ -1,0 +1,171 @@
+"""Run a read-only coding conversation against one Git commit."""
+
+import argparse
+from collections.abc import Callable, Sequence
+import json
+from pathlib import Path, PurePosixPath
+import subprocess
+from typing import Literal
+from urllib.error import URLError
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.tools import BaseTool, ToolException, tool
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+
+from .model import OllamaChatModel
+
+
+MAX_FILE_BYTES = 32_768
+MAX_SEARCH_MATCHES = 20
+
+
+class RuntimeState(MessagesState):
+    model_turns: int
+
+
+def run_read_only(
+    repository: Path,
+    task: str,
+    model: Callable[[list[BaseMessage], Sequence[BaseTool]], AIMessage],
+    *,
+    max_model_turns: int = 5,
+) -> tuple[Literal["answered", "model_turn_limit"], list[BaseMessage]]:
+    """Return the stop reason and transcript for one bounded coding attempt."""
+    if not task.strip() or max_model_turns < 1:
+        raise ValueError("Provide a nonempty task and a positive model turn limit")
+
+    def git(*args: str, allowed_codes: tuple[int, ...] = (0,)) -> bytes:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", *args], cwd=repository,
+            capture_output=True, timeout=5,
+        )
+        if result.returncode not in allowed_codes:
+            result.check_returncode()
+        return result.stdout
+
+    commit = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+
+    @tool
+    def read_file(path: str) -> str:
+        """Read a small UTF-8 file by its repository-relative path at the starting commit."""
+        relative = PurePosixPath(path)
+        if not relative.parts or relative.is_absolute() or ".." in relative.parts or "\x00" in path:
+            raise ToolException("Provide a repository-relative file path without parent traversal")
+
+        # Reading the Git object also keeps worktree symlinks and local files out of scope.
+        blob = f"{commit}:{relative.as_posix()}"
+        try:
+            if int(git("cat-file", "-s", blob)) > MAX_FILE_BYTES:
+                raise ToolException(f"File exceeds the {MAX_FILE_BYTES}-byte limit")
+            content = git("cat-file", "blob", blob)
+            if b"\x00" in content:
+                raise ToolException("File must contain UTF-8 text")
+            return content.decode("utf-8")
+        except subprocess.CalledProcessError as exc:
+            raise ToolException("Path does not name a file at the starting commit") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ToolException("Git timed out while reading the file") from exc
+        except UnicodeDecodeError as exc:
+            raise ToolException("File must contain UTF-8 text") from exc
+
+    @tool
+    def search_repository(query: str) -> str:
+        """Find literal text in tracked files. Returns paths, line numbers, and excerpts."""
+        if not query.strip() or len(query) > 200 or any(char in query for char in "\x00\r\n"):
+            raise ToolException("Provide a nonempty single-line search term of at most 200 characters")
+        try:
+            output = git(
+                "grep", "--no-color", "--no-column", "--full-name", "-I", "-n", "-z", "-F",
+                "-m", str(MAX_SEARCH_MATCHES + 1), "-e", query, commit, "--", allowed_codes=(0, 1),
+            )
+        except subprocess.CalledProcessError as exc:
+            raise ToolException("Git could not search the starting commit") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ToolException("Git timed out while searching the repository") from exc
+
+        matches = []
+        offset = 0
+        # Git separates the path and line number with NULs, so colons in paths are safe.
+        while offset < len(output) and len(matches) < MAX_SEARCH_MATCHES:
+            path_end = output.index(b"\x00", offset)
+            number_end = output.index(b"\x00", path_end + 1)
+            line_end = output.index(b"\n", number_end + 1)
+            excerpt = output[number_end + 1:line_end].decode("utf-8", errors="replace")
+            matches.append({
+                "path": output[offset:path_end].decode("utf-8", errors="replace").removeprefix(f"{commit}:"),
+                "line": int(output[path_end + 1:number_end]),
+                "text": excerpt if len(excerpt) <= 240 else excerpt[:240] + "…",
+            })
+            offset = line_end + 1
+        return json.dumps({"matches": matches, "truncated": offset < len(output)})
+
+    tools = (search_repository, read_file)
+
+    def ask_model(state: RuntimeState) -> dict:
+        reply = model(state["messages"], tools)
+        if reply.invalid_tool_calls:
+            raise ValueError("The model returned an invalid tool call")
+        if len(reply.tool_calls) > 1:
+            raise ValueError("This runtime supports one tool call per model turn")
+        return {"messages": [reply], "model_turns": state["model_turns"] + 1}
+
+    def next_node(state: RuntimeState) -> Literal["tools", "__end__"]:
+        reply = state["messages"][-1]
+        # Execute the tool only when a model turn remains to consume its result.
+        if isinstance(reply, AIMessage) and reply.tool_calls and state["model_turns"] < max_model_turns:
+            return "tools"
+        return END
+
+    graph = StateGraph(RuntimeState)
+    graph.add_node("model", ask_model)
+    graph.add_node("tools", ToolNode(tools, handle_tool_errors=(ToolException,)))
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", next_node)
+    graph.add_edge("tools", "model")
+
+    result = graph.compile().invoke(
+        {
+            "messages": [
+                SystemMessage(content=(
+                    "Inspect the repository to answer the task. Use search_repository to find relevant "
+                    "paths when needed, then use read_file to inspect them before drawing conclusions. "
+                    "Use at most one tool per turn. Cite the paths that support your answer."
+                )),
+                HumanMessage(content=task),
+            ],
+            "model_turns": 0,
+        },
+        config={"recursion_limit": 2 * max_model_turns + 1},
+    )
+    messages = result["messages"]
+    last_reply = messages[-1]
+    if isinstance(last_reply, AIMessage) and last_reply.tool_calls:
+        return "model_turn_limit", messages
+    return "answered", messages
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Explore a local Git repository with Ollama")
+    parser.add_argument("repository", type=Path)
+    parser.add_argument("task")
+    parser.add_argument("--model", default="qwen3:8b")
+    parser.add_argument("--ollama-url", default="http://localhost:11434")
+    args = parser.parse_args()
+    ollama = OllamaChatModel(model=args.model, base_url=args.ollama_url)
+    try:
+        reason, messages = run_read_only(args.repository, args.task, ollama.respond_with_tools)
+    except URLError as exc:
+        parser.exit(1, f"Ollama request to {ollama.base_url} failed: {exc.reason}\n")
+    for message in messages:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                print(f"Requested {call['name']}({json.dumps(call['args'])})")
+    print(f"Outcome: {reason}")
+    if reason == "answered":
+        print(messages[-1].content)
+    return 0 if reason == "answered" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

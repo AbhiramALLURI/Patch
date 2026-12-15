@@ -223,3 +223,38 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Decision:** Reuse the existing Ollama source editor and diff builder. Verify each candidate in an isolated copy of the same commit and record the accepted diff in the report.
 - **Why:** Full-file generation fits the existing model interface and lets the runner rebuild a candidate diff for each attempt without changing the target checkout.
 - **Consequences:** The CLI needs a repository-relative Python file and caller-provided checks. Multi-file edits and model-authored checks are future capabilities.
+
+## D-034: Use an explicit graph for the coding runtime
+- **Date:** 2026-12-15
+- **Decision:** Use LangGraph for model and tool turns with an injected model callable.
+- **Why:** Keep the turn sequence visible and test it with a scripted model.
+- **Options considered:** A plain Python loop or extending the single-file proposer.
+- **Consequences:** Provider integration can use the same tool contract in a later slice.
+
+## D-035: Read the repository at the starting commit
+- **Date:** 2026-12-15
+- **Decision:** Give the read-only tool access to bounded UTF-8 text from the starting Git commit.
+- **Why:** Make repeated reads independent of local, uncommitted workspace changes.
+- **Options considered:** Read files directly from the working tree.
+- **Consequences:** When the runtime gains editing, it will need to read its edits in a separate workspace.
+
+## D-036: Bound the coding conversation
+- **Date:** 2026-12-15
+- **Decision:** Allow one tool call per turn and stop with a specific reason when the model-turn budget is exhausted.
+- **Why:** Keep this first loop predictable and leave a model turn to consume each executed tool result.
+- **Options considered:** Allow parallel tool calls and rely on LangGraph's recursion limit.
+- **Consequences:** The final request is recorded when the budget expires before it can run.
+
+## D-037: Let the model choose literal repository searches
+- **Date:** 2026-12-15
+- **Decision:** Expose `search_repository` alongside `read_file`. The model supplies the term, and Patch runs `git grep` against the starting commit.
+- **Why:** A question can lead to several searches while Patch controls the command, snapshot, and amount of context returned.
+- **Options considered:** Start with directory listing or let the model supply shell commands.
+- **Consequences:** The model sees bounded path and line matches and chooses which files to read.
+
+## D-038: Use native Ollama tool calling for repository discovery
+- **Date:** 2026-12-15
+- **Decision:** Extend the existing Ollama HTTP adapter to send tool schemas and translate tool requests and results between Ollama and LangGraph.
+- **Why:** The model can choose a tool using the task and previous results, and the single-file proposer can keep its text interface.
+- **Options considered:** Parse tool requests from generated text or add a separate Ollama integration package.
+- **Consequences:** Discovery requires an Ollama model that supports tool calling and a reachable Ollama endpoint.
