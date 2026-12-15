@@ -258,3 +258,10 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The model can choose a tool using the task and previous results, and the single-file proposer can keep its text interface.
 - **Options considered:** Parse tool requests from generated text or add a separate Ollama integration package.
 - **Consequences:** Discovery requires an Ollama model that supports tool calling and a reachable Ollama endpoint.
+
+## D-039: Guide the model toward code identifiers
+- **Date:** 2026-12-15
+- **Decision:** Explain literal search in the prompt and direct the model to vary a missed query and read promising matches.
+- **Why:** A live run repeated natural-language terms and reached the turn limit without reading any file.
+- **Options considered:** Increase the turn budget or expand queries in the search tool.
+- **Consequences:** The model remains responsible for selecting search terms. The original pagination question can be rerun unchanged.

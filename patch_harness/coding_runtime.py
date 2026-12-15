@@ -71,7 +71,7 @@ def run_read_only(
 
     @tool
     def search_repository(query: str) -> str:
-        """Find literal text in tracked files. Returns paths, line numbers, and excerpts."""
+        """Find exact text in tracked files. Pass one identifier, route, or short code fragment."""
         if not query.strip() or len(query) > 200 or any(char in query for char in "\x00\r\n"):
             raise ToolException("Provide a nonempty single-line search term of at most 200 characters")
         try:
@@ -128,9 +128,14 @@ def run_read_only(
         {
             "messages": [
                 SystemMessage(content=(
-                    "Inspect the repository to answer the task. Use search_repository to find relevant "
-                    "paths when needed, then use read_file to inspect them before drawing conclusions. "
-                    "Use at most one tool per turn. Cite the paths that support your answer."
+                    "Answer the task using evidence from the repository. Use one tool per turn. "
+                    "search_repository matches exact text. Search for one likely code identifier, "
+                    "route, or short code fragment. Translate phrases into code spelling when useful "
+                    "(for example, 'request timeout' suggests 'request_timeout' or 'timeout'). "
+                    "If a search returns no matches, try a shorter term or a different code spelling. "
+                    "Do not repeat an unsuccessful query. When a match looks relevant, call read_file "
+                    "with its path to verify the behavior. Cite the files you read and say what you "
+                    "could not establish from the available evidence."
                 )),
                 HumanMessage(content=task),
             ],
