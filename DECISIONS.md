@@ -279,3 +279,10 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The model can explore multiple leads in one turn while the runtime controls how many tools execute.
 - **Options considered:** Require single calls or execute every requested call.
 - **Consequences:** This replaces the single-call limit in D-036. Calls that depend on previous tool output still need a later model turn.
+
+## D-042: Show tool results alongside requests in the CLI trace
+- **Date:** 2026-12-15
+- **Decision:** Group requests by model turn and pair them with tool results by call ID. Summarize results and distinguish skipped calls from errors.
+- **Why:** The request-only output made it unclear whether pagination files were read before the turn limit.
+- **Options considered:** Print full tool output or add live streaming events.
+- **Consequences:** The CLI shows the completed run's trace without echoing full file contents or search excerpts.

@@ -203,6 +203,38 @@ def run_read_only(
     return "answered", messages
 
 
+def print_tool_trace(messages: Sequence[BaseMessage]) -> None:
+    # Call IDs keep the results paired with the right requests inside a batch.
+    results = {message.tool_call_id: message for message in messages if isinstance(message, ToolMessage)}
+    turns = (message for message in messages if isinstance(message, AIMessage))
+    for turn, reply in enumerate(turns, start=1):
+        if not reply.tool_calls:
+            print(f"Turn {turn}: answer")
+            continue
+
+        print(f"Turn {turn}:")
+        for call in reply.tool_calls:
+            name = call["name"]
+            result = results.get(call["id"])
+            if result is None:
+                summary = "skipped (model turn limit reached)"
+            elif len(reply.tool_calls) > MAX_TOOL_CALLS_PER_TURN:
+                summary = "skipped (batch exceeded the tool call limit)"
+            elif result.status == "error":
+                summary = f"error ({result.content})"
+            elif name == "search_repository":
+                data = json.loads(result.content)
+                suffix = " (truncated)" if data["truncated"] else ""
+                summary = f"ran, {len(data['matches'])} matches{suffix}"
+            elif name == "list_repository":
+                data = json.loads(result.content)
+                suffix = f" (next offset: {data['next_offset']})" if data["next_offset"] is not None else ""
+                summary = f"ran, {len(data['entries'])} directory entries{suffix}"
+            else:
+                summary = f"ran, read {len(result.content)} characters"
+            print(f"  {name}({json.dumps(call['args'])}): {summary}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Explore a local Git repository with Ollama")
     parser.add_argument("repository", type=Path)
@@ -215,10 +247,7 @@ def main() -> int:
         reason, messages = run_read_only(args.repository, args.task, ollama.respond_with_tools)
     except URLError as exc:
         parser.exit(1, f"Ollama request to {ollama.base_url} failed: {exc.reason}\n")
-    for message in messages:
-        if isinstance(message, AIMessage):
-            for call in message.tool_calls:
-                print(f"Requested {call['name']}({json.dumps(call['args'])})")
+    print_tool_trace(messages)
     print(f"Outcome: {reason}")
     if reason == "answered":
         print(messages[-1].content)
