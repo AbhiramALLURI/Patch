@@ -299,3 +299,9 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The agent's files can survive a process restart, and applying a candidate for verification cannot alter the agent's index or working tree.
 - **Options considered:** A temporary clone for the entire run or a worktree linked to the caller's Git repository.
 - **Consequences:** Each run owns a checkout on disk. Graph checkpoints and candidate recovery will use that workspace in subsequent slices.
+
+## D-045: Stage applied workspace patches and export the candidate from Git
+- **Decision:** Accept a bounded Git unified diff and apply it with `git apply --index`. Generate the candidate from the staged changes against the pinned base commit.
+- **Why:** Git validates patch context, and its index records additions, edits, and deletions for the same candidate diff the verifier can replay.
+- **Options considered:** Exact-text replacement and whole-file writes.
+- **Consequences:** Each tool call returns the cumulative staged paths. The verifier receives a Git-generated diff, and the agent workflow must serialize mutations to a run's workspace.

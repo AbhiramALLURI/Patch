@@ -15,12 +15,14 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from .model import OllamaChatModel
+from .repository import apply_workspace_patch
 
 
 MAX_FILE_BYTES = 32_768
 MAX_SEARCH_MATCHES = 20
 MAX_DIRECTORY_ENTRIES = 40
 MAX_TOOL_CALLS_PER_TURN = 3
+MAX_PATCH_BYTES = 128 * 1024
 
 
 class RuntimeState(MessagesState):
@@ -33,6 +35,30 @@ class DiscoveryResult:
     reason: Literal["answered", "model_turn_limit"]
     files_read: tuple[str, ...]
     messages: list[BaseMessage]
+
+
+def workspace_edit_tool(workspace: Path) -> BaseTool:
+    """Bind the edit tool to a workspace created for this run."""
+    @tool
+    def apply_patch(patch: str) -> str:
+        """Apply a Git unified diff with a/ and b/ paths. Return all staged paths for the run."""
+        try:
+            data = patch.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ToolException("Provide a UTF-8 patch") from exc
+        if not data.strip() or len(data) > MAX_PATCH_BYTES:
+            raise ToolException(f"Provide a nonempty patch of at most {MAX_PATCH_BYTES} bytes")
+
+        try:
+            paths = apply_workspace_patch(workspace, data)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.decode("utf-8", errors="replace").strip()
+            raise ToolException(f"Git could not complete the edit: {detail[-2000:]}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ToolException("Git timed out while processing the edit") from exc
+        return json.dumps({"staged_paths": paths})
+
+    return apply_patch
 
 
 def run_read_only(

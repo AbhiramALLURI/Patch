@@ -1,5 +1,6 @@
 """Prepare repository workspaces and run repository verification."""
 
+from os import fsdecode
 from pathlib import Path, PurePosixPath
 import subprocess
 from tempfile import TemporaryDirectory
@@ -39,6 +40,22 @@ def initialize_repository_workspace(repo: Path, output: Path) -> tuple[Path, str
                check=True).stdout.decode("ascii").strip()
     git(workspace, "--no-replace-objects", "checkout", "--detach", base, check=True)
     return workspace, base
+
+
+def apply_workspace_patch(workspace: Path, patch: bytes) -> tuple[str, ...]:
+    """Apply one patch to the saved checkout and stage its changes for verification."""
+    # Git checks the entire patch against the index and working tree before applying it.
+    git(workspace, "apply", "--index", "--whitespace=nowarn", "-", input=patch, check=True)
+    result = git(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", "--",
+                 check=True)
+    return tuple(fsdecode(path) for path in result.stdout.split(b"\0") if path)
+
+
+def workspace_diff(workspace: Path, base_commit: str) -> bytes:
+    """Export the staged candidate as a replayable diff against the pinned base."""
+    return git(workspace, "--no-replace-objects", "diff", "--cached", "--binary", "--full-index",
+               "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+               "--src-prefix=a/", "--dst-prefix=b/", base_commit, "--", check=True).stdout
 
 
 def run_repository(
