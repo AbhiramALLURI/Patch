@@ -2,6 +2,7 @@
 
 import argparse
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -26,6 +27,14 @@ class RuntimeState(MessagesState):
     model_turns: int
 
 
+@dataclass
+class DiscoveryResult:
+    commit: str
+    reason: Literal["answered", "model_turn_limit"]
+    files_read: tuple[str, ...]
+    messages: list[BaseMessage]
+
+
 def run_read_only(
     repository: Path,
     task: str,
@@ -34,6 +43,18 @@ def run_read_only(
     max_model_turns: int = 5,
 ) -> tuple[Literal["answered", "model_turn_limit"], list[BaseMessage]]:
     """Return the stop reason and transcript for one bounded coding attempt."""
+    result = discover_repository(repository, task, model, max_model_turns=max_model_turns)
+    return result.reason, result.messages
+
+
+def discover_repository(
+    repository: Path,
+    task: str,
+    model: Callable[[list[BaseMessage], Sequence[BaseTool]], AIMessage],
+    *,
+    max_model_turns: int = 5,
+) -> DiscoveryResult:
+    """Return discovery evidence tied to the commit that the tools inspected."""
     if not task.strip() or max_model_turns < 1:
         raise ValueError("Provide a nonempty task and a positive model turn limit")
 
@@ -198,9 +219,22 @@ def run_read_only(
     )
     messages = result["messages"]
     last_reply = messages[-1]
+    reason: Literal["answered", "model_turn_limit"] = "answered"
     if isinstance(last_reply, AIMessage) and last_reply.tool_calls:
-        return "model_turn_limit", messages
-    return "answered", messages
+        reason = "model_turn_limit"
+
+    # Search matches and pending requests do not prove the model saw the file.
+    successful_reads = {
+        message.tool_call_id for message in messages
+        if isinstance(message, ToolMessage) and message.name == "read_file" and message.status == "success"
+    }
+    files_read = dict.fromkeys(
+        PurePosixPath(call["args"]["path"]).as_posix()
+        for message in messages if isinstance(message, AIMessage)
+        for call in message.tool_calls
+        if call["name"] == "read_file" and call["id"] in successful_reads
+    )
+    return DiscoveryResult(commit, reason, tuple(files_read), messages)
 
 
 def print_tool_trace(messages: Sequence[BaseMessage]) -> None:

@@ -286,3 +286,16 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** The request-only output made it unclear whether pagination files were read before the turn limit.
 - **Options considered:** Print full tool output or add live streaming events.
 - **Consequences:** The CLI shows the completed run's trace without echoing full file contents or search excerpts.
+
+## D-043: Return discovery evidence tied to its starting commit
+- **Date:** 2026-12-16
+- **Decision:** Return the starting commit, stop reason, paths from successful file reads, and transcript in a structured result.
+- **Why:** The editing stage can use the same snapshot and tell which files the model actually read.
+- **Options considered:** Parse paths from the final answer or treat all search matches as inspected files.
+- **Consequences:** A run that reaches its turn limit can still report partial evidence. The caller uses the stop reason to decide whether to proceed.
+
+## D-044: Store the detached checkout in the run directory
+- **Decision:** Reserve a private run directory and make an independent Git clone at its starting commit. Give verification a disposable clone with its own index.
+- **Why:** The agent's files can survive a process restart, and applying a candidate for verification cannot alter the agent's index or working tree.
+- **Options considered:** A temporary clone for the entire run or a worktree linked to the caller's Git repository.
+- **Consequences:** Each run owns a checkout on disk. Graph checkpoints and candidate recovery will use that workspace in subsequent slices.

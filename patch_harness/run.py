@@ -49,9 +49,11 @@ def execute(
     verify: Callable[[bytes], Verification],
     baseline_check: Callable[[], Verification] | None = None,
     allow_empty_success: bool = True,
+    output_reserved: bool = False,
 ) -> Run:
     """Run one original proposal, with one repair and one runner retry."""
-    output.mkdir(parents=True, exist_ok=False)
+    if not output_reserved:
+        output.mkdir(parents=True, exist_ok=False)
     run = Run(base_commit, task)
     repairs_left = runner_retries_left = 1
     feedback = None

@@ -1,4 +1,4 @@
-"""Run Patch against one tracked Python source file in a local repository."""
+"""Prepare repository workspaces and run repository verification."""
 
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -27,6 +27,20 @@ except Exception:
 """
 
 
+def initialize_repository_workspace(repo: Path, output: Path) -> tuple[Path, str]:
+    """Reserve a run directory and check out an independent copy of its base."""
+    repo = repo.resolve(strict=True)
+    output = output.absolute()
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    workspace = output / "workspace"
+    git(output, "--no-replace-objects", "clone", "--no-local", "--no-checkout", "--",
+        str(repo), str(workspace), check=True)
+    base = git(workspace, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}",
+               check=True).stdout.decode("ascii").strip()
+    git(workspace, "--no-replace-objects", "checkout", "--detach", base, check=True)
+    return workspace, base
+
+
 def run_repository(
     *, repo: Path, file_path: str, task: str, output: Path, image: str,
     model: ChatModel, acceptance: Path | None, regression: list[str], timeout: int,
@@ -44,13 +58,14 @@ def run_repository(
         raise ValueError("Supply a nonempty task and a positive check timeout")
     acceptance_script = acceptance.read_bytes() if acceptance else None
     require_image(image)
+    workspace, base = initialize_repository_workspace(repo, output)
     with TemporaryDirectory(prefix="patch-run-", dir=Path.home()) as directory:
         root = Path(directory)
         root.chmod(0o755)
         clone = root / "repository"
-        git(root, "clone", "--no-local", "--no-checkout", "--", str(repo.resolve()),
+        # Verification gets its own index. Its disposable clone can borrow the saved objects.
+        git(root, "clone", "--shared", "--no-checkout", "--", str(workspace),
             str(clone), check=True)
-        base = git(clone, "rev-parse", "HEAD", check=True).stdout.decode().strip()
         target = git(clone, "--literal-pathspecs", "ls-tree", base, "--", str(path), check=True).stdout
         if not target.startswith((b"100644 blob ", b"100755 blob ")):
             raise ValueError("--file must name a regular tracked Python file at HEAD")
@@ -107,5 +122,5 @@ def run_repository(
             base_commit=base, task=task, output=output,
             propose=create_llm_proposer(CandidateGenerator(model), task, str(path), source),
             verify=verify, baseline_check=(lambda: verify(b"", baseline=True)) if acceptance else None,
-            allow_empty_success=False,
+            allow_empty_success=False, output_reserved=True,
         )
