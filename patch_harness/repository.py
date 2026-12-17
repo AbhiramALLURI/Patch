@@ -59,16 +59,22 @@ def workspace_diff(workspace: Path, base_commit: str) -> bytes:
 
 
 def run_repository(
-    *, repo: Path, file_path: str, task: str, output: Path, image: str,
+    *, repo: Path, file_path: str | None, task: str, output: Path, image: str,
     model: ChatModel, acceptance: Path | None, regression: list[str], timeout: int,
 ) -> Run:
-    path = PurePosixPath(file_path)
-    if (
+    path = PurePosixPath(file_path) if file_path is not None else None
+    if path is not None and (
         path.is_absolute() or ".." in path.parts or path.suffix != ".py"
-        or any(character.isspace() for character in file_path)
-        or any(character in file_path for character in "\\:")
+        or any(character.isspace() for character in str(path))
+        or any(character in str(path) for character in "\\:")
     ):
         raise ValueError("--file must be a repository-relative Python path without whitespace")
+    if path is None:
+        from .coding_runtime import run_coding_loop
+
+        tool_model = getattr(model, "respond_with_tools", None)
+        if not callable(tool_model):
+            raise ValueError("Workspace mode requires a model that supports tool calls")
     if not acceptance and not regression:
         raise ValueError("Supply --acceptance, --regression or both")
     if not task.strip() or timeout < 1:
@@ -83,14 +89,6 @@ def run_repository(
         # Verification gets its own index. Its disposable clone can borrow the saved objects.
         git(root, "clone", "--shared", "--no-checkout", "--", str(workspace),
             str(clone), check=True)
-        target = git(clone, "--literal-pathspecs", "ls-tree", base, "--", str(path), check=True).stdout
-        if not target.startswith((b"100644 blob ", b"100755 blob ")):
-            raise ValueError("--file must name a regular tracked Python file at HEAD")
-        source_bytes = git(clone, "show", f"{base}:{path}", check=True).stdout
-        source = source_bytes.decode("utf-8")
-        if len(source_bytes) > 48_000 or not source.endswith("\n") or "\r" in source:
-            raise ValueError("The target must be a UTF-8 file of at most 48 KB with LF line endings")
-
         check_dir = root / "checks"
         check_dir.mkdir(mode=0o755)
         acceptance_command = ["python", "-B", "-c", ACCEPTANCE_RUNNER]
@@ -135,9 +133,24 @@ def run_repository(
             except (OSError, subprocess.CalledProcessError) as exc:
                 return Verification(Outcome.EVALUATOR_ERROR, str(exc))
 
+        baseline_check = (lambda: verify(b"", baseline=True)) if acceptance else None
+        if path is None:
+            return run_coding_loop(
+                workspace=workspace, base_commit=base, task=task, output=output,
+                model=tool_model, verify=verify, baseline_check=baseline_check,
+            )
+
+        target = git(clone, "--literal-pathspecs", "ls-tree", base, "--", str(path), check=True).stdout
+        if not target.startswith((b"100644 blob ", b"100755 blob ")):
+            raise ValueError("--file must name a regular tracked Python file at HEAD")
+        source_bytes = git(clone, "show", f"{base}:{path}", check=True).stdout
+        source = source_bytes.decode("utf-8")
+        if len(source_bytes) > 48_000 or not source.endswith("\n") or "\r" in source:
+            raise ValueError("The target must be a UTF-8 file of at most 48 KB with LF line endings")
+
         return execute(
             base_commit=base, task=task, output=output,
             propose=create_llm_proposer(CandidateGenerator(model), task, str(path), source),
-            verify=verify, baseline_check=(lambda: verify(b"", baseline=True)) if acceptance else None,
+            verify=verify, baseline_check=baseline_check,
             allow_empty_success=False, output_reserved=True,
         )

@@ -305,3 +305,15 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Git validates patch context, and its index records additions, edits, and deletions for the same candidate diff the verifier can replay.
 - **Options considered:** Exact-text replacement and whole-file writes.
 - **Consequences:** Each tool call returns the cumulative staged paths. The verifier receives a Git-generated diff, and the agent workflow must serialize mutations to a run's workspace.
+
+## D-046: Route workspace edits through a dedicated graph node
+- **Decision:** Execute `apply_patch` alone, then refresh the staged snapshot used by repository tools. Export the candidate against the starting commit.
+- **Why:** Each read batch sees a consistent version of the files, and a successful edit is visible on the next turn.
+- **Options considered:** Run edits in the read-tool batch or use a separate editing workflow after discovery.
+- **Consequences:** The model retries a mixed batch with the edit on its own turn. The result carries both the candidate diff and the stop reason so callers can distinguish a completed turn sequence from a partial edit.
+
+## D-047: Route workspace verification and repair through LangGraph
+- **Decision:** Enter the workspace graph when a repository task omits `--file`. Put baseline, editing, and candidate verification in graph nodes.
+- **Why:** Verification determines whether to stop, retry the same candidate after interruption, or give the model one repair attempt against its staged edits.
+- **Options considered:** Use the existing runner to route verification, or combine editing and checking into one node.
+- **Consequences:** The graph uses the existing Docker checker and reports. Normal proposals and repairs each get 12 model turns. A turn-limited diff remains available for inspection.

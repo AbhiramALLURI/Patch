@@ -30,8 +30,8 @@ def main() -> int:
     parser.add_argument("--check-timeout", type=int, help="Seconds per Docker check (default: 60)")
     args = parser.parse_args()
     if args.repo is not None:
-        if not args.file or not args.task:
-            parser.error("--repo requires --file and --task")
+        if not args.task:
+            parser.error("--repo requires --task")
         if args.model_id or args.region or args.never_fix or args.interrupt_once:
             parser.error("Bedrock and simulation flags are only available in demo mode")
         try:
@@ -45,6 +45,10 @@ def main() -> int:
                 ),
                 timeout=args.check_timeout if args.check_timeout is not None else 60,
             )
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"langgraph", "langchain_core"}:
+                raise
+            parser.error("Workspace mode needs LangGraph. Run with uv run --with langgraph patch-harness.")
         except FileExistsError:
             parser.error(f"Output directory already exists: {args.output}")
         except subprocess.CalledProcessError as exc:
