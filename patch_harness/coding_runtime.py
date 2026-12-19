@@ -109,6 +109,33 @@ def run_workspace(
     )
 
 
+def load_pending_candidate(output: Path) -> bytes | None:
+    """Load the saved diff for a running task with no recorded verification."""
+    report_path = output / "run.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+    candidates = report["candidates"]
+    if report["stop_reason"] != "running" or not candidates:
+        return None
+
+    candidate = candidates[-1]
+    if candidate["verification"]:
+        return None
+
+    # The report is written after the diff and identifies the committed snapshot.
+    filename = f"candidate-{len(candidates)}.diff"
+    if candidate["diff"] != filename:
+        raise ValueError("Unexpected pending candidate filename")
+
+    diff = (output / filename).read_bytes()
+    if sha256(diff).hexdigest() != candidate["sha256"]:
+        raise ValueError(f"Pending candidate digest does not match: {filename}")
+    return diff
+
+
 class CodingLoopState(TypedDict, total=False):
     feedback: str
     candidate_diff: bytes

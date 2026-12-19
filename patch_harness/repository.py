@@ -1,5 +1,9 @@
 """Prepare repository workspaces and run repository verification."""
 
+from contextlib import contextmanager
+from dataclasses import asdict
+import json
+import os
 from os import fsdecode
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -10,7 +14,7 @@ from .demo import git
 from .isolation import require_image, run_repository_check
 from .model import ChatModel
 from .proposer import create_llm_proposer
-from .run import Outcome, Run, Verification, execute
+from .run import Candidate, Outcome, Run, Verification, execute
 
 # A failed assertion describes behavior. Import/setup failures describe the check.
 ACCEPTANCE_RUNNER = """\
@@ -58,30 +62,12 @@ def workspace_diff(workspace: Path, base_commit: str) -> bytes:
                "--src-prefix=a/", "--dst-prefix=b/", base_commit, "--", check=True).stdout
 
 
-def run_repository(
-    *, repo: Path, file_path: str | None, task: str, output: Path, image: str,
-    model: ChatModel, acceptance: Path | None, regression: list[str], timeout: int,
-) -> Run:
-    path = PurePosixPath(file_path) if file_path is not None else None
-    if path is not None and (
-        path.is_absolute() or ".." in path.parts or path.suffix != ".py"
-        or any(character.isspace() for character in str(path))
-        or any(character in str(path) for character in "\\:")
-    ):
-        raise ValueError("--file must be a repository-relative Python path without whitespace")
-    if path is None:
-        from .coding_runtime import run_coding_loop
-
-        tool_model = getattr(model, "respond_with_tools", None)
-        if not callable(tool_model):
-            raise ValueError("Workspace mode requires a model that supports tool calls")
-    if not acceptance and not regression:
-        raise ValueError("Supply --acceptance, --regression or both")
-    if not task.strip() or timeout < 1:
-        raise ValueError("Supply a nonempty task and a positive check timeout")
-    acceptance_script = acceptance.read_bytes() if acceptance else None
-    require_image(image)
-    workspace, base = initialize_repository_workspace(repo, output)
+@contextmanager
+def repository_verifier(
+    *, workspace: Path, base: str, output: Path, image: str,
+    acceptance_script: bytes | None, regression: list[str], timeout: int,
+    label_prefix: str = "verification",
+):
     with TemporaryDirectory(prefix="patch-run-", dir=Path.home()) as directory:
         root = Path(directory)
         root.chmod(0o755)
@@ -102,7 +88,7 @@ def run_repository(
         def verify(diff: bytes, *, baseline: bool = False) -> Verification:
             nonlocal invocation
             invocation += 1
-            label = "baseline" if baseline else f"verification-{invocation}"
+            label = "baseline" if baseline else f"{label_prefix}-{invocation}"
             try:
                 git(clone, "read-tree", base, check=True)
                 with TemporaryDirectory(dir=root, prefix="checkout-") as directory:
@@ -133,6 +119,94 @@ def run_repository(
             except (OSError, subprocess.CalledProcessError) as exc:
                 return Verification(Outcome.EVALUATOR_ERROR, str(exc))
 
+        yield clone, verify
+
+
+def resume_repository(
+    *, output: Path, image: str, acceptance: Path | None,
+    regression: list[str], timeout: int,
+) -> Run:
+    """Verify the candidate saved by a stopped workspace run."""
+    import fcntl
+
+    from .coding_runtime import load_pending_candidate
+
+    if not (acceptance or regression) or timeout < 1:
+        raise ValueError("Supply at least one check and a positive check timeout")
+    output = output.resolve(strict=True)
+    workspace = output / "workspace"
+    descriptor = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Lock a stable inode because publishing run.json replaces its inode.
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        diff = load_pending_candidate(output)
+        if diff is None:
+            raise ValueError("No candidate awaiting verification in this run")
+
+        report_path = output / "run.json"
+        saved = json.loads(report_path.read_text(encoding="utf-8"))
+        base = saved["base_commit"]
+        if len(base) not in (40, 64) or any(c not in "0123456789abcdef" for c in base):
+            raise ValueError("The saved base must be a full Git commit ID")
+        history = [
+            Candidate(item["diff"], item["sha256"], [
+                Verification(**result) for result in item["verification"]
+            ])
+            for item in saved["candidates"]
+        ]
+        baseline = Verification(**saved["baseline"]) if saved["baseline"] else None
+        run = Run(base, saved["task"], candidates=history, baseline=baseline)
+
+        script = acceptance.read_bytes() if acceptance else None
+        require_image(image)
+        with repository_verifier(
+            workspace=workspace, base=base, output=output, image=image,
+            acceptance_script=script, regression=regression, timeout=timeout,
+            label_prefix=f"resume-candidate-{len(history)}",
+        ) as (_, verify):
+            result = verify(diff)
+
+        candidate = history[-1]
+        candidate.verification.append(result)
+        run.stop_reason = result.outcome
+        if result.outcome == Outcome.PASSED:
+            run.accepted_diff = candidate.diff
+        pending = output / "run.json.tmp"
+        pending.write_text(json.dumps(asdict(run), indent=2) + "\n", encoding="utf-8")
+        pending.replace(report_path)
+        return run
+    finally:
+        os.close(descriptor)
+
+
+def run_repository(
+    *, repo: Path, file_path: str | None, task: str, output: Path, image: str,
+    model: ChatModel, acceptance: Path | None, regression: list[str], timeout: int,
+) -> Run:
+    path = PurePosixPath(file_path) if file_path is not None else None
+    if path is not None and (
+        path.is_absolute() or ".." in path.parts or path.suffix != ".py"
+        or any(character.isspace() for character in str(path))
+        or any(character in str(path) for character in "\\:")
+    ):
+        raise ValueError("--file must be a repository-relative Python path without whitespace")
+    if path is None:
+        from .coding_runtime import run_coding_loop
+
+        tool_model = getattr(model, "respond_with_tools", None)
+        if not callable(tool_model):
+            raise ValueError("Workspace mode requires a model that supports tool calls")
+    if not acceptance and not regression:
+        raise ValueError("Supply --acceptance, --regression or both")
+    if not task.strip() or timeout < 1:
+        raise ValueError("Supply a nonempty task and a positive check timeout")
+    acceptance_script = acceptance.read_bytes() if acceptance else None
+    require_image(image)
+    workspace, base = initialize_repository_workspace(repo, output)
+    with repository_verifier(
+        workspace=workspace, base=base, output=output, image=image,
+        acceptance_script=acceptance_script, regression=regression, timeout=timeout,
+    ) as (clone, verify):
         baseline_check = (lambda: verify(b"", baseline=True)) if acceptance else None
         if path is None:
             return run_coding_loop(

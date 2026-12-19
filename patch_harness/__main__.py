@@ -7,13 +7,14 @@ from .bedrock import bedrock_editor
 from .demo import run_demo
 from .isolation import DEFAULT_IMAGE
 from .model import OllamaChatModel
-from .repository import run_repository
+from .repository import resume_repository, run_repository
 from .run import Run
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate and verify a Python patch, or run the built-in demo")
-    parser.add_argument("output", type=Path, help="New directory for run.json and the candidate diffs")
+    parser.add_argument("output", type=Path, help="Run directory for run.json and the candidate diffs")
+    parser.add_argument("--resume", action="store_true", help="Verify a saved candidate in an existing run")
     parser.add_argument("--never-fix", action="store_true", help="Demonstrate repair exhaustion")
     parser.add_argument("--interrupt-once", action="store_true", help="Simulate a runner interruption")
     parser.add_argument("--docker", action="store_true", help="Run verification in Docker")
@@ -29,6 +30,21 @@ def main() -> int:
     parser.add_argument("--ollama-url", help="Ollama server URL (default: http://localhost:11434)")
     parser.add_argument("--check-timeout", type=int, help="Seconds per Docker check (default: 60)")
     args = parser.parse_args()
+    if args.resume:
+        if any((args.repo, args.file, args.task, args.model_id, args.region,
+                args.ollama_model, args.ollama_url, args.never_fix, args.interrupt_once)):
+            parser.error("--resume uses the saved repository and accepts verification options")
+        try:
+            run = resume_repository(
+                output=args.output, image=args.image, acceptance=args.acceptance,
+                regression=shlex.split(args.regression) if args.regression else [],
+                timeout=args.check_timeout if args.check_timeout is not None else 60,
+            )
+        except subprocess.CalledProcessError as exc:
+            parser.error(exc.stderr.decode(errors="replace").strip())
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            parser.error(str(exc))
+        return report(run, args.output)
     if args.repo is not None:
         if not args.task:
             parser.error("--repo requires --task")
