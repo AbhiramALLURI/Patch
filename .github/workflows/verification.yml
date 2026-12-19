@@ -17,6 +17,57 @@ jobs:
       - run: docker build -t patch-verifier:local .
       - run: patch-harness runs/repair --docker
       - run: patch-harness runs/interruption --docker --interrupt-once
+      - name: Resume a saved candidate in Docker
+        run: |
+          python -m pip install langgraph
+          python - <<'PY'
+          import json
+          from dataclasses import asdict
+          from hashlib import sha256
+          from pathlib import Path
+
+          from patch_harness.demo import CHECKS, SOURCE, TASK, git
+          from patch_harness.repository import initialize_repository_workspace
+          from patch_harness.run import Candidate, Run
+
+          source = Path("runs/resume-source").resolve()
+          source.mkdir(parents=True)
+          git(source, "init", check=True)
+          app = source / "app.py"
+          app.write_text(SOURCE, encoding="utf-8")
+          git(source, "add", "app.py", check=True)
+          git(source, "-c", "user.name=Patch Fixture", "-c", "user.email=fixture@example.test",
+              "commit", "-m", "Baseline pagination", check=True)
+
+          output = Path("runs/resume")
+          workspace, base = initialize_repository_workspace(source, output)
+          (workspace / "app.py").write_text(
+              SOURCE.replace("Query(20)", "Query(20, ge=1, le=100)"), encoding="utf-8",
+          )
+          diff = git(workspace, "diff", base, "--", "app.py", check=True).stdout
+          candidate = Candidate("candidate-1.diff", sha256(diff).hexdigest())
+
+          # Recreate the on-disk state after saving a candidate and before recording verification.
+          (output / candidate.diff).write_bytes(diff)
+          (output / "run.json").write_text(
+              json.dumps(asdict(Run(base, TASK, candidates=[candidate]))), encoding="utf-8",
+          )
+          Path("runs/resume-acceptance.py").write_text(
+              CHECKS + "\nassert not failures, failures\n", encoding="utf-8",
+          )
+          PY
+          patch-harness runs/resume --resume --acceptance runs/resume-acceptance.py
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          run = json.loads(Path("runs/resume/run.json").read_text(encoding="utf-8"))
+          assert run["stop_reason"] == "passed", run
+          assert run["accepted_diff"] == "candidate-1.diff", run
+          candidate, = run["candidates"]
+          result, = candidate["verification"]
+          assert result["outcome"] == "passed", result
+          PY
       - name: Repair exhaustion preserves both diffs
         run: |
           status=0
