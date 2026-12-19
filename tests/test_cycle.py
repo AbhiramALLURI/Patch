@@ -123,3 +123,118 @@ class RepositoryCycleTests(unittest.TestCase):
         run, _ = self.run_cycle(["limit = 10"], acceptance=False)
         self.assertIsNone(run.baseline)
         self.assertEqual(run.stop_reason, "passed")
+
+
+class WorkspaceRecoveryTests(unittest.TestCase):
+    def test_restarts_verify_and_repair_with_original_checks(self):
+        import os
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        from langchain_core.messages import AIMessage, ToolMessage
+
+        from patch_harness.demo import git
+        from patch_harness.repository import resume_repository, run_repository
+        from patch_harness.run import load_run
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "source"
+            repo.mkdir()
+            git(repo, "init", check=True)
+            (repo / "app.py").write_text("limit = 0\n")
+            script = repo / "check.sh"
+            script.write_text("python -c 'from app import limit; assert limit > 0'\n")
+            git(repo, "add", ".", check=True)
+            git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-m", "Baseline", check=True)
+            acceptance = root / "acceptance.py"
+            acceptance.write_text("from app import limit\nassert limit == 10\n")
+            output = root / "run"
+            seen = []
+
+            class Model:
+                def __init__(self, previous, wanted):
+                    self.previous = previous
+                    self.wanted = wanted
+                    self.verified_tool = False
+
+                def respond_with_tools(self, messages, tools):
+                    last = messages[-1]
+                    if not isinstance(last, ToolMessage):
+                        diff = ("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+                                f"@@ -1 +1 @@\n-limit = {self.previous}\n+limit = {self.wanted}\n")
+                        return AIMessage(content="", tool_calls=[
+                            {"name": "apply_patch", "args": {"patch": diff}, "id": "edit"},
+                        ])
+                    if last.name == "apply_patch":
+                        self_test.assertEqual(last.status, "success", last.content)
+                        return AIMessage(content="", tool_calls=[
+                            {"name": "run_check", "args": {"argv": ["bash", "check.sh"]}, "id": "check"},
+                        ])
+                    self_test.assertIn("exited with 0", last.content)
+                    self.verified_tool = True
+                    return AIMessage(content="Updated limit")
+
+            class PausedModel:
+                def respond_with_tools(self, messages, tools):
+                    raise KeyboardInterrupt
+
+            self_test = self
+            from patch_harness.isolation import run_repository_check as docker_check
+
+            pause_on_candidate = True
+
+            def verify(work, checks, command, image, timeout):
+                nonlocal pause_on_candidate
+                value = int((work / "app.py").read_text().split("=")[1])
+                acceptance_check = (checks / "acceptance.py").exists()
+                self.assertFalse((work / ".git").exists())
+                self.assertEqual(timeout, 20)
+                if acceptance_check:
+                    self.assertIn("limit == 10", (checks / "acceptance.py").read_text())
+                seen.append((value, acceptance_check))
+                if acceptance_check and value == 5 and pause_on_candidate:
+                    pause_on_candidate = False
+                    raise KeyboardInterrupt
+                if os.environ.get("PATCH_TEST_DOCKER") == "1":
+                    return docker_check(work, checks, command, image, timeout)
+                return CompletedProcess(command, int(value != 10 if acceptance_check else value <= 0),
+                                        "check output", "")
+
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                stack.enter_context(patch("patch_harness.repository.run_repository_check", side_effect=verify))
+                if os.environ.get("PATCH_TEST_DOCKER") != "1":
+                    stack.enter_context(patch("patch_harness.repository.verifier_image_id", return_value="test-image"))
+                    stack.enter_context(patch("patch_harness.repository.require_image"))
+                first = Model(0, 5)
+                with self.assertRaises(KeyboardInterrupt):
+                    run_repository(repo=repo, file_path=None, task="Set limit to 10", output=output,
+                                   model=first, image="patch-verifier:local", acceptance=acceptance,
+                                   regression=["bash", "check.sh"], timeout=20)
+                self.assertTrue(first.verified_tool)
+                self.assertEqual(load_run(output).phase, "verify")
+                acceptance.unlink()
+
+                with self.assertRaises(KeyboardInterrupt):
+                    resume_repository(output=output, model=PausedModel())
+                self.assertEqual(load_run(output).phase, "edit")
+                self.assertEqual(load_run(output).candidates[0].verification[0].outcome, Outcome.CHECK_FAILED)
+
+                repair = Model(5, 10)
+                verified = resume_repository(output=output, model=repair)
+                self.assertTrue(repair.verified_tool)
+                self.assertEqual(verified.phase, "done")
+                self.assertEqual(verified.accepted_diff, "candidate-2.diff")
+                self.assertEqual((repo / "app.py").read_text(), "limit = 0\n")
+                self.assertIn((5, False), seen)
+                self.assertIn((10, False), seen)
+                self.assertEqual(resume_repository(output=output), verified)
+                traces = [
+                    json.loads(path.read_text()) for path in output.glob("tools-*.json")
+                ]
+                self.assertEqual(len(traces), 2)
+                for trace in traces:
+                    self.assertEqual([item["name"] for item in trace], ["apply_patch", "run_check"])
+                    self.assertTrue(all(item["status"] == "success" for item in trace))

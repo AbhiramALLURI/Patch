@@ -14,11 +14,11 @@ from .run import Run
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate and verify a Python patch, or run the built-in demo")
     parser.add_argument("output", type=Path, help="Run directory for run.json and the candidate diffs")
-    parser.add_argument("--resume", action="store_true", help="Verify a saved candidate in an existing run")
+    parser.add_argument("--resume", action="store_true", help="Continue an interrupted workspace run")
     parser.add_argument("--never-fix", action="store_true", help="Demonstrate repair exhaustion")
     parser.add_argument("--interrupt-once", action="store_true", help="Simulate a runner interruption")
     parser.add_argument("--docker", action="store_true", help="Run verification in Docker")
-    parser.add_argument("--image", default=DEFAULT_IMAGE, help="Local Docker verifier image")
+    parser.add_argument("--image", help=f"Local Docker verifier image (default: {DEFAULT_IMAGE})")
     parser.add_argument("--model-id", help="Bedrock model or inference profile ID")
     parser.add_argument("--region", help="AWS region for Bedrock")
     parser.add_argument("--repo", type=Path, help="Local Git repository to patch at HEAD")
@@ -37,8 +37,8 @@ def main() -> int:
         try:
             run = resume_repository(
                 output=args.output, image=args.image, acceptance=args.acceptance,
-                regression=shlex.split(args.regression) if args.regression else [],
-                timeout=args.check_timeout if args.check_timeout is not None else 60,
+                regression=shlex.split(args.regression) if args.regression is not None else None,
+                timeout=args.check_timeout,
             )
         except subprocess.CalledProcessError as exc:
             parser.error(exc.stderr.decode(errors="replace").strip())
@@ -54,7 +54,7 @@ def main() -> int:
             regression = shlex.split(args.regression) if args.regression else []
             run = run_repository(
                 repo=args.repo, file_path=args.file, task=args.task, output=args.output,
-                image=args.image, acceptance=args.acceptance, regression=regression,
+                image=args.image or DEFAULT_IMAGE, acceptance=args.acceptance, regression=regression,
                 model=OllamaChatModel(
                     model=args.ollama_model or "qwen3:8b",
                     base_url=args.ollama_url or "http://localhost:11434",
@@ -95,7 +95,7 @@ def main() -> int:
     try:
         run = run_demo(
             args.output, never_fix=args.never_fix, interrupt_once=args.interrupt_once,
-            docker_image=args.image if args.docker or edit is not None else None,
+            docker_image=(args.image or DEFAULT_IMAGE) if args.docker or edit is not None else None,
             edit=edit,
         )
     except FileExistsError:
@@ -112,6 +112,8 @@ def report(run: Run, output: Path) -> int:
     for candidate in run.candidates:
         outcomes = ", ".join(result.outcome for result in candidate.verification)
         print(f"{candidate.diff}: {outcomes}")
+    if run.summary and run.stop_reason in {"passed", "already_satisfied"}:
+        print(run.summary)
     if run.accepted_diff:
         print(f"Verified diff: {output / run.accepted_diff}")
     print(f"{run.stop_reason} — {output / 'run.json'}")

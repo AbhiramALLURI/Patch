@@ -38,6 +38,25 @@ class Run:
     stop_reason: str = "running"
     baseline: Verification | None = None
     accepted_diff: str | None = None
+    phase: str | None = None
+    summary: str | None = None
+
+
+def save_run(output: Path, run: Run) -> None:
+    pending = output / "run.json.tmp"
+    pending.write_text(json.dumps(asdict(run), indent=2) + "\n", encoding="utf-8")
+    pending.replace(output / "run.json")
+
+
+def load_run(output: Path) -> Run:
+    data = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    data["candidates"] = [
+        Candidate(item["diff"], item["sha256"], [Verification(**r) for r in item["verification"]])
+        for item in data["candidates"]
+    ]
+    if data["baseline"] is not None:
+        data["baseline"] = Verification(**data["baseline"])
+    return Run(**data)
 
 
 def execute(
@@ -59,9 +78,7 @@ def execute(
     feedback = None
 
     def persist() -> None:
-        pending = output / "run.json.tmp"
-        pending.write_text(json.dumps(asdict(run), indent=2) + "\n", encoding="utf-8")
-        pending.replace(output / "run.json")
+        save_run(output, run)
 
     persist()
     if baseline_check is not None:

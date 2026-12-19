@@ -1,9 +1,92 @@
 # Patch
 
-Patch generates reviewable Python changes with local Ollama and verifies them in
-Docker. The repository CLI targets one existing, tracked Python file at Git HEAD.
+Patch turns a task and a committed Git repository into a reviewable diff. In workspace mode,
+the agent uses Ollama to inspect and edit multiple files. LangGraph routes baseline checks,
+editing, final verification, and bounded repair. The Docker verifier checks each candidate
+against the recorded Git commit.
 
-## Run against a repository
+## Run the workspace coding loop
+
+Install Python 3.12+, Git, Docker, uv, and a tool-capable Ollama model. Start Docker and Ollama,
+then build the verifier image with `docker build -t patch-verifier:local .`. Use an image with
+the tools and dependencies required by the target project. For example:
+
+```sh
+uv run --with langgraph patch-harness runs/pagination \
+  --repo /path/to/repository \
+  --task "Enforce page_size 1 through 100 inclusive on GET /items" \
+  --acceptance /tmp/check_pagination.py \
+  --regression "bash scripts/verify.sh" \
+  --ollama-model qwen3:8b
+```
+
+Supply `--acceptance`, `--regression`, or both. Omit the example regression command unless that
+script exists in the target repository. The acceptance example below checks the pagination
+behavior. A regression-only run skips the baseline because its suite may already pass before
+the requested behavior exists.
+
+1. **Baseline.** Patch pins the base commit and creates a private Git checkout. If you supply
+   acceptance, Patch runs the configured checks at the base first. A passing baseline returns
+   `already_satisfied`. A baseline assertion failure becomes context for the agent.
+2. **Edit and inspect.** The model reads tracked files, stages unified diffs with
+   `apply_patch`, and can use `run_check` for targeted commands in Docker. The model gets
+   the command output and exit status as feedback. A targeted check does not accept a candidate.
+3. **Verify.** Patch exports the staged diff against the base and records its digest. It
+   applies that diff to a fresh snapshot and runs each configured check. A failed assertion or
+   unappliable candidate permits one repair. A verifier interruption can retry the candidate
+   once across the run. A baseline timeout also gets one retry. Infrastructure and setup errors
+   remain distinct from assertion failures.
+4. **Return the result.** `run.json` is the source of truth. `stop_reason: passed` and
+   `accepted_diff` identify a verified patch. Use `git apply --check /path/to/candidate.diff`
+   against the recorded base before applying it to your repository. The source checkout stays
+   untouched. The model summary is supplementary.
+
+### Checks and environments
+
+Pass commands as arguments. Patch parses the CLI regression command into an argument list and
+executes it directly. Use `bash scripts/verify.sh` when the project needs Bash. The agent tool
+receives the equivalent argument array, `["bash", "scripts/verify.sh"]`. The image provides Bash,
+language runtimes, dependencies, and environment defaults. A check can use writable space
+under `/tmp`. The sandbox mounts a read-only source snapshot, has no network, and limits
+processes, CPU, memory, elapsed time, and retained output. Targeted checks receive no copy of
+the acceptance script. Install dependencies in the verifier image before the run.
+
+Acceptance scripts should exit 0 on success and use assertions for unmet requirements.
+Regression commands should exit 0 for success and 1 for a failing check. Patch treats other
+exit codes as evaluator errors. Use committed, trusted checks or a trusted external acceptance
+script. A project that requires network services or writes inside the source tree needs a
+verifier environment or test setup adapted to those constraints.
+
+### Resume an interrupted workspace run
+
+```sh
+uv run --with langgraph patch-harness runs/pagination --resume
+```
+
+New workspace runs snapshot the inputs. Resume takes the run directory, uses the original
+commit and verification settings, and picks up from the last published phase. During an
+interrupted edit, the next process starts the model conversation again from the last published
+candidate, or the base if there is no candidate. During interrupted verification it checks
+the published candidate again. A retry repeats a check that had no saved result, so configure
+checks to be safe to rerun. Ollama must be reachable when recovery needs further model turns.
+Keep the pinned Docker image available on the same Docker host or make it available on the host
+that resumes the run. Older runs with a saved pending candidate can still be resumed with their
+original verification flags.
+
+| Run artifact | Purpose |
+|---|---|
+| `workspace/` | Private Git checkout with the original commit and staged edits. |
+| `verification.json` | Saved image ID, regression arguments, timeout, acceptance digest, and Ollama settings. |
+| `acceptance.py` | Exact acceptance script bytes, when supplied. |
+| `run.json` | Current phase, base commit, candidate history, verification results, and accepted diff. |
+| `candidate-N.diff` | Reviewable patch for a candidate. |
+| `tools-*.json` and check logs | Completed tool call statuses and bounded verification output. |
+
+The workspace path uses a Unix file lock and currently targets Linux and macOS. A local worker
+can call `run_repository` and `resume_repository` directly. Worker onboarding and remote storage
+are a separate rollout.
+
+## Legacy single-file mode
 
 Install Python 3.12 or later, Git, Docker, uv, and Ollama. Start Docker and Ollama,
 then prepare the Python verifier image and a model:

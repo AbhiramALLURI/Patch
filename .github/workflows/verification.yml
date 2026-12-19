@@ -12,14 +12,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install .
+      - run: python -m pip install . langgraph
       - run: python -m unittest discover -s tests -v
       - run: docker build -t patch-verifier:local .
+      - name: Verify workspace recovery and Bash checks in Docker
+        env:
+          PATCH_TEST_DOCKER: '1'
+        run: python -m unittest discover -s tests -p test_cycle.py -k WorkspaceRecoveryTests -v
       - run: patch-harness runs/repair --docker
       - run: patch-harness runs/interruption --docker --interrupt-once
       - name: Resume a saved candidate in Docker
         run: |
-          python -m pip install langgraph
           python - <<'PY'
           import json
           from dataclasses import asdict

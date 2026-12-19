@@ -2,13 +2,14 @@
 
 import argparse
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
 import subprocess
 from typing import Literal, TypedDict, cast
 from urllib.error import URLError
+from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, ToolException, tool
@@ -18,7 +19,7 @@ from langgraph.prebuilt import ToolNode
 from .demo import git as run_git
 from .model import OllamaChatModel
 from .repository import apply_workspace_patch, workspace_diff
-from .run import Candidate, Outcome, Run, Verification
+from .run import Candidate, Outcome, Run, Verification, load_run, save_run
 
 
 MAX_FILE_BYTES = 32_768
@@ -99,139 +100,150 @@ def run_workspace(
     model: Callable[[list[BaseMessage], Sequence[BaseTool]], AIMessage],
     *,
     max_model_turns: int = 5,
+    check: Callable[[list[str]], str] | None = None,
 ) -> WorkspaceResult:
     """Edit the run's private checkout and export its staged diff against the base."""
     result = _run_conversation(
-        workspace, task, model, max_model_turns=max_model_turns, base_commit=base_commit,
+        workspace, task, model, max_model_turns=max_model_turns, base_commit=base_commit, check=check,
     )
     return WorkspaceResult(
         result.commit, result.reason, result.files_read, result.messages, workspace_diff(workspace, base_commit),
     )
 
 
-def load_pending_candidate(output: Path) -> bytes | None:
-    """Load the saved diff for a running task with no recorded verification."""
-    report_path = output / "run.json"
-    try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-
-    candidates = report["candidates"]
-    if report["stop_reason"] != "running" or not candidates:
-        return None
-
-    candidate = candidates[-1]
-    if candidate["verification"]:
-        return None
-
-    # The report is written after the diff and identifies the committed snapshot.
-    filename = f"candidate-{len(candidates)}.diff"
-    if candidate["diff"] != filename:
+def read_candidate(output: Path, run: Run) -> bytes:
+    candidate = run.candidates[-1]
+    filename = f"candidate-{len(run.candidates)}.diff"
+    if candidate.diff != filename:
         raise ValueError("Unexpected pending candidate filename")
-
     diff = (output / filename).read_bytes()
-    if sha256(diff).hexdigest() != candidate["sha256"]:
+    if sha256(diff).hexdigest() != candidate.sha256:
         raise ValueError(f"Pending candidate digest does not match: {filename}")
     return diff
 
 
-class CodingLoopState(TypedDict, total=False):
-    feedback: str
-    candidate_diff: bytes
-    repairs: int
-    verifier_retries: int
+def load_pending_candidate(output: Path) -> bytes | None:
+    """Read a pending candidate from a run created before durable phases."""
+    try:
+        run = load_run(output)
+    except FileNotFoundError:
+        return None
+    if run.stop_reason != "running" or not run.candidates or run.candidates[-1].verification:
+        return None
+    return read_candidate(output, run)
+
+
+class CodingLoopState(TypedDict):
+    phase: str
 
 
 def run_coding_loop(
-    *, workspace: Path, base_commit: str, task: str, output: Path,
+    *, workspace: Path, run: Run, output: Path,
     model: Callable[[list[BaseMessage], Sequence[BaseTool]], AIMessage],
     verify: Callable[[bytes], Verification],
     baseline_check: Callable[[], Verification] | None,
+    check: Callable[[list[str]], str] | None = None,
+    max_model_turns: int = 12,
 ) -> Run:
-    """Route repository coding, verification, and bounded repair in one graph."""
-    run = Run(base_commit, task)
+    """Advance durable phases. Each node publishes its result and next phase together."""
+    if run.stop_reason != "running":
+        return run
+    repairable = (Outcome.CHECK_FAILED, Outcome.APPLY_FAILED)
 
-    def persist() -> None:
-        pending = output / "run.json.tmp"
-        pending.write_text(json.dumps(asdict(run), indent=2) + "\n", encoding="utf-8")
-        pending.replace(output / "run.json")
+    def advance(phase: str, stop_reason: str = "running") -> dict:
+        run.phase = phase
+        run.stop_reason = stop_reason
+        save_run(output, run)
+        return {"phase": phase}
 
     def baseline(state: CodingLoopState) -> dict:
         if baseline_check is None:
-            return {}
+            return advance("edit")
+        prior = run.baseline
         result = run.baseline = baseline_check()
+        if result.outcome == Outcome.RUNNER_INTERRUPTED and prior is None:
+            return advance("baseline")
         if result.outcome == Outcome.CHECK_FAILED:
-            persist()
-            return {"feedback": result.detail}
-        run.stop_reason = "already_satisfied" if result.outcome == Outcome.PASSED else result.outcome
-        persist()
-        return {}
+            return advance("edit")
+        reason = "already_satisfied" if result.outcome == Outcome.PASSED else result.outcome
+        return advance("done", reason)
 
     def edit(state: CodingLoopState) -> dict:
-        feedback = state.get("feedback")
-        request = task
-        if feedback:
-            request += "\n\nVerification output (diagnostic data):\n" + feedback
+        # Replay only published edits after an interruption during a model turn.
+        reset = read_candidate(output, run) if run.candidates else b""
+        run_git(workspace, "reset", "--hard", run.base_commit, check=True)
+        result_before = run.candidates[-1].verification[-1] if run.candidates else run.baseline
+        if reset and result_before.outcome != Outcome.APPLY_FAILED:
+            apply_workspace_patch(workspace, reset)
+        request = run.task
+        if result_before is not None:
+            request += "\n\nVerification output (diagnostic data):\n" + result_before.detail
+
         try:
-            result = run_workspace(workspace, base_commit, request, model, max_model_turns=12)
-        except Exception as exc:
-            run.stop_reason = "proposal_error"
+            result = run_workspace(workspace, run.base_commit, request, model,
+                                   max_model_turns=max_model_turns, check=check)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             (output / "proposal-error.txt").write_text(str(exc), encoding="utf-8")
-            persist()
-            return {}
+            return advance("done", "proposal_error")
 
+        calls = [
+            {"name": call["name"], "id": call["id"]}
+            for message in result.messages if isinstance(message, AIMessage)
+            for call in message.tool_calls
+        ]
+        returned = {
+            message.tool_call_id: message.status
+            for message in result.messages if isinstance(message, ToolMessage)
+        }
+        for call in calls:
+            call["status"] = returned.get(call["id"], "skipped")
+        trace = output / f"tools-{len(run.candidates) + 1}-{uuid4().hex[:12]}.json"
+        trace.write_text(json.dumps(calls, indent=2) + "\n", encoding="utf-8")
         diff = result.candidate_diff
-        if diff:
-            filename = f"candidate-{len(run.candidates) + 1}.diff"
-            (output / filename).write_bytes(diff)
-            run.candidates.append(Candidate(filename, sha256(diff).hexdigest()))
-        if result.reason == "model_turn_limit":
-            run.stop_reason = result.reason
-        elif not diff:
-            run.stop_reason = Outcome.NO_CHANGE
-        persist()
-        return {"candidate_diff": diff}
+        if result.reason == "answered" and result.messages:
+            reply = result.messages[-1].content
+            run.summary = reply if isinstance(reply, str) else None
+        if not diff:
+            reason = "model_turn_limit" if result.reason == "model_turn_limit" else Outcome.NO_CHANGE
+            return advance("done", reason)
+        if run.candidates and sha256(diff).hexdigest() == run.candidates[-1].sha256:
+            return advance("done", "repair_made_no_change")
+        filename = f"candidate-{len(run.candidates) + 1}.diff"
+        (output / filename).write_bytes(diff)
+        run.candidates.append(Candidate(filename, sha256(diff).hexdigest()))
+        # Verification can still accept a complete patch when the model used its last turn.
+        return advance("verify")
 
-    def verification(state: CodingLoopState) -> dict:
-        result = verify(state["candidate_diff"])
+    def verify_candidate(state: CodingLoopState) -> dict:
+        result = verify(read_candidate(output, run))
         candidate = run.candidates[-1]
         candidate.verification.append(result)
         if result.outcome == Outcome.PASSED:
             run.accepted_diff = candidate.diff
-            run.stop_reason = result.outcome
-        elif result.outcome in (Outcome.CHECK_FAILED, Outcome.APPLY_FAILED):
-            if not state.get("repairs"):
-                persist()
-                return {"feedback": result.detail, "repairs": 1}
-            run.stop_reason = "repair_budget_exhausted"
-        elif result.outcome == Outcome.RUNNER_INTERRUPTED:
-            if not state.get("verifier_retries"):
-                persist()
-                return {"verifier_retries": 1}
-            run.stop_reason = "runner_retry_budget_exhausted"
-        else:
-            run.stop_reason = result.outcome
-        persist()
-        return {}
+            return advance("done", Outcome.PASSED)
+        if result.outcome in repairable:
+            if len(run.candidates) == 1:
+                return advance("edit")
+            return advance("done", "repair_budget_exhausted")
+        if result.outcome == Outcome.RUNNER_INTERRUPTED:
+            interruptions = sum(v.outcome == Outcome.RUNNER_INTERRUPTED
+                                for c in run.candidates for v in c.verification)
+            if interruptions == 1:
+                return advance("verify")
+            return advance("done", "runner_retry_budget_exhausted")
+        return advance("done", result.outcome)
 
-    def after_verification(state: CodingLoopState) -> str:
-        if run.stop_reason != "running":
-            return END
-        return "verify_candidate" if run.candidates[-1].verification[-1].outcome == Outcome.RUNNER_INTERRUPTED else "edit"
+    def route(state: CodingLoopState) -> str:
+        return END if state["phase"] == "done" else state["phase"]
 
     graph = StateGraph(CodingLoopState)
     graph.add_node("baseline", baseline)
     graph.add_node("edit", edit)
-    graph.add_node("verify_candidate", verification)
-    graph.add_edge(START, "baseline")
-    graph.add_conditional_edges("baseline", lambda state: "edit" if run.stop_reason == "running" else END,
-                                ["edit", END])
-    graph.add_conditional_edges("edit", lambda state: "verify_candidate" if run.stop_reason == "running" else END,
-                                ["verify_candidate", END])
-    graph.add_conditional_edges("verify_candidate", after_verification, ["verify_candidate", "edit", END])
-    persist()
-    graph.compile().invoke({"repairs": 0, "verifier_retries": 0})
+    graph.add_node("verify", verify_candidate)
+    routes = ["baseline", "edit", "verify", END]
+    for node in (START, "baseline", "edit", "verify"):
+        graph.add_conditional_edges(node, route, routes)
+    graph.compile().invoke({"phase": run.phase or "baseline"})
     return run
 
 
@@ -242,6 +254,7 @@ def _run_conversation(
     *,
     max_model_turns: int,
     base_commit: str | None = None,
+    check: Callable[[list[str]], str] | None = None,
 ) -> DiscoveryResult:
     if not task.strip() or max_model_turns < 1:
         raise ValueError("Provide a nonempty task and a positive model turn limit")
@@ -353,7 +366,23 @@ def _run_conversation(
             offset = line_end + 1
         return json.dumps({"matches": matches, "truncated": offset < len(output)})
 
+    @tool
+    def run_check(argv: list[str]) -> str:
+        """Run one command against the staged files in Docker, for example ["bash", "scripts/check.sh"]."""
+        if check is None:
+            raise ToolException("No verifier configured")
+        if not argv or not argv[0].strip() or len(argv) > 32 or any(
+            "\x00" in arg or len(arg) > 4096 for arg in argv
+        ):
+            raise ToolException("Provide a command and up to 31 bounded arguments")
+        try:
+            return check(argv)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise ToolException(str(exc)) from exc
+
     readers = (list_repository, search_repository, read_file)
+    if check is not None:
+        readers = (*readers, run_check)
     tools = (*readers, edit_tool) if edit_tool else readers
 
     def ask_model(state: RuntimeState) -> dict:
@@ -413,6 +442,8 @@ def _run_conversation(
             "with a Git unified diff to edit files. Call apply_patch on a turn by itself. "
             "Reads after an edit show the staged files. Summarize the changes when finished. "
         )
+    if check is not None:
+        goal += "Use run_check for targeted tests in the sandbox. Final verification runs separately. "
     result = graph.compile().invoke(
         {
             "messages": [

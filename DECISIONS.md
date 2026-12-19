@@ -317,3 +317,16 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **Why:** Verification determines whether to stop, retry the same candidate after interruption, or give the model one repair attempt against its staged edits.
 - **Options considered:** Use the existing runner to route verification, or combine editing and checking into one node.
 - **Consequences:** The graph uses the existing Docker checker and reports. Normal proposals and repairs each get 12 model turns. A turn-limited diff remains available for inspection.
+
+## Durable workspace coding loop
+
+- **DECISION:** Save verification inputs once in `verification.json` and copy the acceptance script — preserves original arguments and exact script bytes across restarts — require the caller to supply the original flags at every restart.
+- **DECISION:** Resolve the verifier image to its local Docker image ID — a mutable tag can point to different contents after a restart — persist the tag alone. The same image must still be present wherever the run resumes.
+- **DECISION:** Persist the current phase and its result together in the run report — recovery can derive the next node and remaining candidate retry budget from the same history — save LangGraph's entire model conversation to a separate checkpoint database.
+- **DECISION:** Replay the last published Git diff before starting a recovered edit — a process can stop midway through a model conversation and leave staged changes — continue from whatever is currently staged. The model conversation restarts at that boundary.
+- **DECISION:** Serialize workspace ownership with a file lock — two processes advancing one run could overwrite verification results or corrupt its index — rely on the CLI caller to prevent simultaneous resumes.
+- **DECISION:** Give the model a targeted Docker command tool and run configured final checks independently — test output helps the model iterate, and the final result uses the original checks against the exact candidate — let the model decide when its own tests are sufficient.
+- **DECISION:** Execute argument lists in Docker, with explicit Bash support — preserves shell scripts where projects need them and keeps simple commands literal — invoke every command through a shell.
+- **DECISION:** Record tool call names, IDs, and statuses plus bounded check output — provides a debugging record with predictable retained output — persist the complete prompt and conversation transcript.
+- **DECISION:** Keep one model repair and one candidate verifier retry — bounds calls and distinguishes failed assertions from interruptions — retry both indefinitely or apply a single shared budget.
+- **DECISION:** Keep compatibility for older pending-candidate runs — they already have a recorded diff and base commit — require all historical runs to be regenerated with the new workspace settings.
