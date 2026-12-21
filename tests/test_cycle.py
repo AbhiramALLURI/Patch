@@ -280,6 +280,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
             def model(messages, tools):
                 if isinstance(messages[-1], ToolMessage):
+                    if messages[-1].name == "apply_patch":
+                        return AIMessage(content="", tool_calls=[
+                            {"name": "read_file", "args": {"path": "missing.py"}, "id": "read"}
+                        ])
                     return AIMessage(content="Edit rejected")
                 return AIMessage(content="", tool_calls=[
                     {"name": "apply_patch", "args": {"patch": "invalid diff\n"}, "id": "edit"}
@@ -303,8 +307,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 self.assertIn("Git could not complete the edit", trace[0]["error"])
                 if enabled == "1":
                     self.assertEqual(trace[0]["patch_input"], "invalid diff\n")
+                    self.assertEqual(trace[1]["tool_input"], {"path": "missing.py"})
                 else:
                     self.assertNotIn("patch_input", trace[0])
+                    self.assertNotIn("tool_input", trace[1])
                 events = (output / "events.jsonl").read_text()
                 self.assertNotIn("Git could not complete the edit", events)
                 self.assertNotIn("invalid diff", events)

@@ -246,7 +246,7 @@ def run_coding_loop(
             message.tool_call_id: message
             for message in result.messages if isinstance(message, ToolMessage)
         }
-        log_patch_input = os.environ.get("PATCH_DEBUG_PATCH_INPUT") == "1"
+        log_tool_inputs = os.environ.get("PATCH_DEBUG_PATCH_INPUT") == "1"
         calls = []
         for message in result.messages:
             if not isinstance(message, AIMessage):
@@ -258,7 +258,13 @@ def run_coding_loop(
                 if response and status == "error" and isinstance(response.content, str):
                     detail = response.content
                     record["error"] = detail[:2048] + ("…" if len(detail) > 2048 else "")
-                if log_patch_input and call["name"] == "apply_patch" and status == "error":
+                if log_tool_inputs and status == "error" and call["name"] != "apply_patch":
+                    args = json.dumps(call["args"], ensure_ascii=True)
+                    if len(args) <= 4096:
+                        record["tool_input"] = call["args"]
+                    else:
+                        record["tool_input_preview"] = args[:4096]
+                if log_tool_inputs and call["name"] == "apply_patch" and status in {"error", "skipped"}:
                     patch = call["args"].get("patch")
                     if isinstance(patch, str):
                         record["patch_input"] = patch[:MAX_PATCH_BYTES]
