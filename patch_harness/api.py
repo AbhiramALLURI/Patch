@@ -8,13 +8,14 @@ from hashlib import sha256
 import logging
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import sys
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .registry import Registry
@@ -32,18 +33,65 @@ def signal_group(fd: int, sig: int) -> None:
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     timeout_seconds: int | None = Field(None, strict=True, ge=1, le=86400)
+    profile: str = Field("default", pattern=r"^[A-Za-z0-9_-]{1,64}$")
     task: str = Field(min_length=1, max_length=8192, pattern=r"^[^\x00]+$")
 
 
+class Profile(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    repo: Path
+    regression: str | None = Field(None, min_length=1, pattern=r"^[^\x00]+$")
+    acceptance: Path | None = None
+    image: str | None = Field(None, min_length=1, pattern=r"^[^\x00]+$")
+    model: str | None = Field(None, min_length=1, pattern=r"^[^\x00]+$")
+
+    def digest(self) -> str:
+        if self.regression and not any((self.acceptance, self.image, self.model)):
+            return sha256(json.dumps([str(self.repo), self.regression]).encode()).hexdigest()
+        payload = self.model_dump(mode="json")
+        if self.acceptance:
+            payload["acceptance_digest"] = sha256(self.acceptance.read_bytes()).hexdigest()
+        return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def arguments(self) -> list[str]:
+        return [f"{flag}={value}" for flag, value in (
+            ("--regression", self.regression), ("--acceptance", self.acceptance),
+            ("--image", self.image), ("--ollama-model", self.model),
+        ) if value is not None]
+
+
+def load_profiles() -> dict[str, Profile]:
+    manifest = os.getenv("PATCH_PROFILES")
+    if manifest:
+        path = Path(manifest).resolve(strict=True)
+        raw = json.loads(path.read_bytes())
+        base = path.parent
+    else:
+        raw = {"default": {"repo": os.environ["PATCH_REPO"], "regression": os.environ["PATCH_REGRESSION"]}}
+        base = Path.cwd()
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("Configure at least one repository profile")
+    profiles = {}
+    for name, data in raw.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            raise ValueError(f"Invalid profile name: {name!r}")
+        profile = Profile.model_validate(data)
+        profile.repo = (base / profile.repo).resolve(strict=True)
+        if not profile.repo.is_dir() or not (profile.regression or profile.acceptance):
+            raise ValueError(f"Profile {name} needs a repository directory and a check")
+        if profile.acceptance:
+            profile.acceptance = (base / profile.acceptance).resolve(strict=True)
+            if not profile.acceptance.is_file():
+                raise ValueError(f"Profile {name} acceptance path must be a file")
+        profiles[name] = profile
+    return profiles
+
+
 def create_app() -> FastAPI:
-    repo = Path(os.environ["PATCH_REPO"]).resolve(strict=True)
-    regression = os.environ["PATCH_REGRESSION"].strip()
-    if not repo.is_dir() or not regression:
-        raise ValueError("Configure a repository directory and regression command")
+    profiles = load_profiles()
     root = Path(os.getenv("PATCH_RUNS", "runs")).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     launch_lock = asyncio.Lock()
-    config = sha256(json.dumps([str(repo), regression]).encode()).hexdigest()
     wake = asyncio.Event()
     stopping = False
     registry = Registry(root / "runs.sqlite3")
@@ -223,31 +271,47 @@ def create_app() -> FastAPI:
             job = await asyncio.to_thread(registry.claim)
             if job is None:
                 break
-            if job["queue_config"] != config:
+            profile = profiles.get(job["profile"])
+            try:
+                config = profile.digest() if profile else None
+            except OSError:
+                config = None
+            if profile is None or config is None or job["queue_config"] != config:
                 await asyncio.to_thread(registry.finish, job["run_id"], None,
-                                        "Repository or regression configuration changed")
+                                        "Repository profile configuration changed")
                 continue
-            launched = await launch(job["run_id"], job["task"])
+            launched = await launch(job["run_id"], job["task"], profile)
             if not launched and job["run_id"] == submitted:
                 raise HTTPException(503, "Worker launch failed")
 
+    @app.get("/profiles")
+    def available_profiles():
+        return sorted(profiles)
+
     @app.post("/runs", status_code=202)
     async def submit(request: Submission):
+        profile = profiles.get(request.profile)
+        if profile is None:
+            raise HTTPException(422, "Unknown repository profile")
+        try:
+            config = await asyncio.to_thread(profile.digest)
+        except OSError as exc:
+            raise HTTPException(503, "Profile check is unavailable") from exc
         run_id = uuid4().hex
         async with launch_lock:
             await asyncio.to_thread(registry.enqueue, run_id, request.task,
-                                    request.timeout_seconds, config)
+                                    request.timeout_seconds, config, request.profile)
             await dispatch(run_id)
         return {"run_id": run_id}
 
-    async def launch(run_id: str, task: str) -> bool:
+    async def launch(run_id: str, task: str, profile: Profile) -> bool:
         try:
             # A separate descriptor keeps liveness independent of stdout redirection.
             with (root / f"{run_id}.lock").open("xb") as lease, (root / f"{run_id}.log").open("xb") as log:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 worker = await asyncio.create_subprocess_exec(
                     sys.executable, "-m", "patch_harness", str(root / run_id),
-                    "--repo", str(repo), f"--task={task}", f"--regression={regression}",
+                    "--repo", str(profile.repo), f"--task={task}", *profile.arguments(),
                     pass_fds=(lease.fileno(),), start_new_session=True,
                     env={**os.environ, "PATCH_RUN_ID": run_id},
                     stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=asyncio.subprocess.STDOUT,
@@ -298,6 +362,17 @@ def create_app() -> FastAPI:
         return {**record,
                 "phase": snapshot.get("phase"), "stop_reason": snapshot.get("stop_reason"),
                 "accepted_diff": snapshot.get("accepted_diff")}
+
+    @app.get("/runs/{run_id}/patch")
+    def patch_artifact(run_id: str):
+        record = status(run_id)
+        name = record["accepted_diff"]
+        if record["status"] != "succeeded" or not name or not re.fullmatch(r"candidate-[0-9]+\.diff", name):
+            raise HTTPException(404, "No verified patch available")
+        path = root / run_id / name
+        if path.is_symlink() or not path.is_file():
+            raise HTTPException(404, "Verified patch file is missing")
+        return FileResponse(path, media_type="text/x-diff", filename=name)
 
     @app.get("/runs/{run_id}/events")
     async def events(run_id: str, last_event_id: int = Header(0, ge=0)):

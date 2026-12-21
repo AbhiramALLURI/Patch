@@ -300,6 +300,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         model=model, verify=verify, baseline_check=None,
                     )
                 self.assertEqual(run.stop_reason, Outcome.NO_CHANGE)
+                self.assertIsNone(run.summary)
                 trace_path = next(output.glob("tools-*.json"))
                 trace = json.loads(trace_path.read_text())
                 trace_path.unlink()
@@ -415,3 +416,41 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertEqual(turns, 4)
             events = [json.loads(line)["type"] for line in (output / "events.jsonl").read_text().splitlines()]
             self.assertEqual(events.count("tool.started"), 2)
+
+    def test_search_retries_when_git_lacks_match_limit(self):
+        import subprocess
+        from unittest.mock import patch
+
+        from langchain_core.messages import AIMessage
+        from patch_harness.coding_runtime import discover_repository
+        from patch_harness.demo import git
+
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git(repo, "init", check=True)
+            (repo / "app.py").write_text("limit = 20\n")
+            git(repo, "add", "app.py", check=True)
+            git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-m", "Baseline", check=True)
+            actual_run = subprocess.run
+            searches = []
+
+            def legacy_git(args, **kwargs):
+                if "grep" in args:
+                    searches.append(args)
+                    if "-m" in args:
+                        return subprocess.CompletedProcess(args, 129, b"", b"error: unknown switch `m'\n")
+                return actual_run(args, **kwargs)
+
+            def model(messages, tools):
+                if len(messages) == 2:
+                    return AIMessage(content="", tool_calls=[
+                        {"name": "search_repository", "args": {"query": "limit"}, "id": "grep"},
+                    ])
+                self.assertEqual(json.loads(messages[-1].content)["matches"][0]["path"], "app.py")
+                return AIMessage(content="Found the limit")
+
+            with patch("patch_harness.coding_runtime.subprocess.run", side_effect=legacy_git):
+                discover_repository(repo, "Find the limit", model)
+            self.assertEqual(len(searches), 2)
+            self.assertNotIn("-m", searches[-1])

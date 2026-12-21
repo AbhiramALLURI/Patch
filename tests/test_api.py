@@ -356,3 +356,47 @@ for _ in range(800):
             self.assertIn("changed", restarted.get("/runs/wrong").json()["error"])
             restarted.get("/runs/next/events")
             self.assertEqual(restarted.get("/runs/next").json()["status"], "succeeded")
+
+    def test_select_repository_profiles_and_download_patch(self):
+        backend = self.root / "backend"
+        backend.mkdir()
+        frontend = self.root / "frontend"
+        frontend.mkdir()
+        (self.root / "acceptance.py").write_text("assert True\n")
+        manifest = self.root / "profiles.json"
+        manifest.write_text(json.dumps({
+            "python": {"repo": "backend", "acceptance": "acceptance.py", "model": "small"},
+            "web": {"repo": "frontend", "regression": "npm test", "image": "patch-node:local"},
+        }))
+        spawn = asyncio.create_subprocess_exec
+        launched = []
+        script = """
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+root.mkdir()
+(root / 'candidate-1.diff').write_text('verified patch')
+(root / 'run.json').write_text(json.dumps({'phase': 'done', 'accepted_diff': 'candidate-1.diff'}))
+"""
+
+        async def worker(*args, **kwargs):
+            launched.append(args)
+            return await spawn(sys.executable, "-c", script, args[3], **kwargs)
+
+        with patch.dict(os.environ, PATCH_PROFILES=str(manifest)), \
+                patch("asyncio.create_subprocess_exec", worker), TestClient(create_app()) as client:
+            self.assertEqual(client.get("/profiles").json(), ["python", "web"])
+            self.assertEqual(client.post("/runs", json={"task": "fix"}).status_code, 422)
+            for profile in ("python", "web"):
+                response = client.post("/runs", json={"task": "fix", "profile": profile})
+                self.assertEqual(response.status_code, 202)
+                url = "/runs/" + response.json()["run_id"]
+                self.assertIn("worker.exit", client.get(url + "/events").text)
+                self.assertEqual(client.get(url).json()["profile"], profile)
+                self.assertEqual(client.get(url + "/patch").text, "verified patch")
+            self.assertIn(str(backend), launched[0])
+            self.assertIn(f"--acceptance={self.root / 'acceptance.py'}", launched[0])
+            self.assertIn("--ollama-model=small", launched[0])
+            self.assertIn(str(frontend), launched[1])
+            self.assertIn("--regression=npm test", launched[1])
+            self.assertIn("--image=patch-node:local", launched[1])

@@ -35,11 +35,13 @@ class Registry:
 
             if "queue_config" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN queue_config TEXT")
+            if "profile" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'")
             db.execute("CREATE INDEX IF NOT EXISTS waiting ON runs(status) WHERE status='queued'")
 
-    def enqueue(self, run_id: str, task: str, timeout: int | None, config: str) -> None:
-        self.write("""INSERT INTO runs(run_id,task,status,created_at,timeout_seconds,queue_config)
-                      VALUES (?,?,'queued',?,?,?)""", run_id, task, now(), timeout, config)
+    def enqueue(self, run_id: str, task: str, timeout: int | None, config: str, profile: str = "default") -> None:
+        self.write("""INSERT INTO runs(run_id,task,status,created_at,timeout_seconds,queue_config,profile)
+                      VALUES (?,?,'queued',?,?,?,?)""", run_id, task, now(), timeout, config, profile)
 
     def claim(self) -> dict | None:
         # Select and reserve the oldest waiting row in a single SQLite statement.
@@ -47,7 +49,7 @@ class Registry:
             db.row_factory = sqlite3.Row
             row = db.execute("""UPDATE runs SET status='starting'
                 WHERE rowid=(SELECT rowid FROM runs WHERE status='queued' ORDER BY rowid LIMIT 1)
-                RETURNING run_id,task,queue_config""").fetchone()
+                RETURNING run_id,task,queue_config,profile""").fetchone()
             return dict(row) if row else None
 
     def cancel_queued(self, run_id: str) -> bool:

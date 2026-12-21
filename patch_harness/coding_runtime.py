@@ -114,7 +114,7 @@ def workspace_replace_tool(workspace: Path, apply_patch: BaseTool) -> BaseTool:
             raise ToolException("File must contain UTF-8 text")
         start = before.find(old_text)
         if start < 0 or before.find(old_text, start + 1) >= 0:
-            raise ToolException("old_text must match exactly once. Read the file and copy a unique span.")
+            raise ToolException("old_text must match exactly once. Copy a short unique line verbatim from read_file, including its whitespace.")
         after = before[:start] + new_text + before[start + len(old_text):]
         # Split only on LF so CRLF and a missing final newline survive the edit.
         def lines(value: str) -> list[str]:
@@ -329,7 +329,8 @@ def run_coding_loop(
         trace = output / f"tools-{len(run.candidates) + 1}-{uuid4().hex[:12]}.json"
         trace.write_text(json.dumps(calls, indent=2) + "\n", encoding="utf-8")
         diff = result.candidate_diff
-        if result.reason == "answered" and result.messages:
+        run.summary = None
+        if diff and result.reason == "answered" and result.messages:
             reply = result.messages[-1].content
             run.summary = reply if isinstance(reply, str) else None
         if not diff:
@@ -400,7 +401,7 @@ def _run_conversation(
         else:
             result = subprocess.run(
                 ["git", "--no-replace-objects", *args], cwd=repository,
-                capture_output=True, timeout=5,
+                capture_output=True, timeout=5, env={**os.environ, "LC_ALL": "C"},
             )
         if result.returncode not in allowed_codes:
             result.check_returncode()
@@ -477,11 +478,17 @@ def _run_conversation(
         """Find exact text in tracked files. Pass one identifier, route, or short code fragment."""
         if not query.strip() or len(query) > 200 or any(char in query for char in "\x00\r\n"):
             raise ToolException("Provide a nonempty single-line search term of at most 200 characters")
+        options = ("--no-color", "--no-column", "--full-name", "-I", "-n", "-z", "-F")
+        target = ("-e", query, snapshot, "--")
         try:
-            output = git(
-                "grep", "--no-color", "--no-column", "--full-name", "-I", "-n", "-z", "-F",
-                "-m", str(MAX_SEARCH_MATCHES + 1), "-e", query, snapshot, "--", allowed_codes=(0, 1),
-            )
+            try:
+                output = git("grep", *options, "-m", str(MAX_SEARCH_MATCHES + 1), *target,
+                             allowed_codes=(0, 1))
+            except subprocess.CalledProcessError as exc:
+                if b"unknown switch `m'" not in exc.stderr:
+                    raise
+                # Older Git lacks -m. The parser below still limits returned matches.
+                output = git("grep", *options, *target, allowed_codes=(0, 1))
         except subprocess.CalledProcessError as exc:
             detail = exc.stderr.decode("utf-8", errors="replace").strip()[:512]
             raise ToolException(f"Git search failed: {detail}. Use list_repository to find a path.") from exc

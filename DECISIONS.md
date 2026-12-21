@@ -400,3 +400,44 @@ curl "$url/$id"
 - **DECISION:** Retry one empty model reply in workspace mode within the existing model turn limit. A second empty reply can end the run and any staged candidate still goes through verification.
 
 - **DECISION:** In workspace mode allow two identical tool batches per staged snapshot. The third receives feedback without executing, and the fourth stops with repeated_tool_calls. A changed staged snapshot resets the counts. A staged diff still goes through candidate verification after a stop.
+
+- **DECISION:** Retry search without git grep -m when legacy Git reports that the option is unsupported. Keep the response match limit. A run that stages no candidate has no model change summary.
+
+### Repository profiles and patch delivery
+
+- **DECISION:** Configure trusted repository profiles with `PATCH_PROFILES`, a path to a JSON manifest. A request selects a profile by name. The operator controls local paths, checks, verifier images, and models. Paths in the manifest are relative to the manifest file unless absolute. Existing PATCH_REPO and PATCH_REGRESSION deployments continue to provide the default profile.
+- **DECISION:** Store the profile name with the queued task. Validate its configuration fingerprint at dispatch, including the acceptance script contents if supplied. Those contents must remain available to the worker. The local CLI still checks out HEAD at worker launch. Use a dedicated checkout if the base must stay fixed while queued.
+- **DECISION:** Serve the accepted diff via GET /runs/{run_id}/patch. Return 404 for runs without an available verified diff. GET /profiles lists available names. The API still assumes a trusted local client and one Linux worker host.
+
+Example `profiles.json` with a pagination acceptance script outside the target repo.
+
+```json
+{
+  "pagination": {
+    "repo": "./patch-test",
+    "acceptance": "./check_pagination.py",
+    "image": "patch-verifier:local",
+    "model": "qwen3:1.7b"
+  }
+}
+```
+
+Run from the Patch checkout with Ollama and the verifier image available.
+
+```sh
+PATCH_PROFILES=./profiles.json uv run --with langgraph --with uvicorn \
+  uvicorn patch_harness.api:create_app --factory --host 127.0.0.1
+```
+
+From a second terminal:
+
+```sh
+api=http://127.0.0.1:8000
+curl -fsS "$api/profiles"
+id=$(curl -fsS "$api/runs" \
+  --json '{"profile":"pagination","task":"Enforce page_size from 1 through 100 inclusive. Keep the default of 20."}' \
+  | python -c 'import json, sys; print(json.load(sys.stdin)["run_id"])')
+curl -fsSN "$api/runs/$id/events"
+curl -fsS "$api/runs/$id"
+curl -fsS "$api/runs/$id/patch" -o "$id.diff"
+```
