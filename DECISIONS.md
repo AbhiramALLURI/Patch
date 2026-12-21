@@ -390,3 +390,5 @@ curl "$url/$id"
 - **DECISION:** Store a fingerprint of the resolved repository path and regression command. Fail queued tasks if these settings change before dispatch. Workers check out HEAD at launch. The queue has no configured length limit and is intended for trusted local clients.
 
 - **DECISION:** Save a bounded tool error message in the local tool trace when a tool returns a text error. This preserves Git rejection details without adding full tool responses to the live event stream.
+
+- **DECISION:** Enable local rejected-patch input capture with `PATCH_DEBUG_PATCH_INPUT=1`. The tool trace stores the patch alongside its error. Oversized input is capped at the edit limit and marked as truncated. Patch text can contain source code.

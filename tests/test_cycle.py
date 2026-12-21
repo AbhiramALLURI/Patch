@@ -259,6 +259,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     self.assertTrue(all(item["status"] == "success" for item in trace))
 
     def test_rejected_patch_records_tool_error(self):
+        from unittest.mock import patch
+
         from langchain_core.messages import AIMessage, ToolMessage
 
         from patch_harness.coding_runtime import run_coding_loop
@@ -280,19 +282,29 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 if isinstance(messages[-1], ToolMessage):
                     return AIMessage(content="Edit rejected")
                 return AIMessage(content="", tool_calls=[
-                    {"name": "apply_patch", "args": {"patch": "invalid diff"}, "id": "edit"}
+                    {"name": "apply_patch", "args": {"patch": "invalid diff\n"}, "id": "edit"}
                 ])
 
             def verify(diff):
                 self.fail("A rejected patch should not produce a candidate")
 
-            run = run_coding_loop(
-                workspace=workspace, output=output,
-                run=Run(commit, "Change the limit", phase="edit"),
-                model=model, verify=verify, baseline_check=None,
-            )
-            self.assertEqual(run.stop_reason, Outcome.NO_CHANGE)
-            trace = json.loads(next(output.glob("tools-*.json")).read_text())
-            self.assertEqual(trace[0]["status"], "error")
-            self.assertIn("Git could not complete the edit", trace[0]["error"])
-            self.assertNotIn("Git could not complete the edit", (output / "events.jsonl").read_text())
+            for enabled in ("0", "1"):
+                with patch.dict("os.environ", {"PATCH_DEBUG_PATCH_INPUT": enabled}):
+                    run = run_coding_loop(
+                        workspace=workspace, output=output,
+                        run=Run(commit, "Change the limit", phase="edit"),
+                        model=model, verify=verify, baseline_check=None,
+                    )
+                self.assertEqual(run.stop_reason, Outcome.NO_CHANGE)
+                trace_path = next(output.glob("tools-*.json"))
+                trace = json.loads(trace_path.read_text())
+                trace_path.unlink()
+                self.assertEqual(trace[0]["status"], "error")
+                self.assertIn("Git could not complete the edit", trace[0]["error"])
+                if enabled == "1":
+                    self.assertEqual(trace[0]["patch_input"], "invalid diff\n")
+                else:
+                    self.assertNotIn("patch_input", trace[0])
+                events = (output / "events.jsonl").read_text()
+                self.assertNotIn("Git could not complete the edit", events)
+                self.assertNotIn("invalid diff", events)

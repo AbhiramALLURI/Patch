@@ -242,21 +242,29 @@ def run_coding_loop(
             (output / "proposal-error.txt").write_text(str(exc), encoding="utf-8")
             return advance("done", "proposal_error")
 
-        calls = [
-            {"name": call["name"], "id": call["id"]}
-            for message in result.messages if isinstance(message, AIMessage)
-            for call in message.tool_calls
-        ]
         returned = {
             message.tool_call_id: message
             for message in result.messages if isinstance(message, ToolMessage)
         }
-        for call in calls:
-            response = returned.get(call["id"])
-            call["status"] = response.status if response else "skipped"
-            if response and response.status == "error" and isinstance(response.content, str):
-                detail = response.content
-                call["error"] = detail[:2048] + ("…" if len(detail) > 2048 else "")
+        log_patch_input = os.environ.get("PATCH_DEBUG_PATCH_INPUT") == "1"
+        calls = []
+        for message in result.messages:
+            if not isinstance(message, AIMessage):
+                continue
+            for call in message.tool_calls:
+                response = returned.get(call["id"])
+                status = response.status if response else "skipped"
+                record = {"name": call["name"], "id": call["id"], "status": status}
+                if response and status == "error" and isinstance(response.content, str):
+                    detail = response.content
+                    record["error"] = detail[:2048] + ("…" if len(detail) > 2048 else "")
+                if log_patch_input and call["name"] == "apply_patch" and status == "error":
+                    patch = call["args"].get("patch")
+                    if isinstance(patch, str):
+                        record["patch_input"] = patch[:MAX_PATCH_BYTES]
+                        if len(patch) > MAX_PATCH_BYTES:
+                            record["patch_input_truncated"] = True
+                calls.append(record)
         trace = output / f"tools-{len(run.candidates) + 1}-{uuid4().hex[:12]}.json"
         trace.write_text(json.dumps(calls, indent=2) + "\n", encoding="utf-8")
         diff = result.candidate_diff
