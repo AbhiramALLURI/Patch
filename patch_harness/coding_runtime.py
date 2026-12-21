@@ -3,14 +3,18 @@
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
+from threading import Lock
 from typing import Literal, TypedDict, cast
 from urllib.error import URLError
 from uuid import uuid4
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, ToolException, tool
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -133,6 +137,49 @@ def load_pending_candidate(output: Path) -> bytes | None:
     return read_candidate(output, run)
 
 
+class RunEvents(BaseCallbackHandler):
+    """One writer per run, shared by parallel LangGraph tool callbacks."""
+
+    def __init__(self, output: Path):
+        self.path = output / "events.jsonl"
+        self.lock = Lock()
+        self.sequence = 0
+        self.run_id = os.environ.get("PATCH_RUN_ID") or uuid4().hex
+        with self.path.open("a+b") as stream:
+            stream.seek(0)
+            for line in stream:
+                # A killed writer can leave an incomplete final record.
+                if not line.endswith(b"\n"):
+                    stream.truncate(stream.tell() - len(line))
+                    break
+                record = json.loads(line)
+                self.sequence = record["sequence"]
+                self.run_id = record["run_id"]
+
+    def emit(self, kind: str, **data) -> None:
+        with self.lock:
+            event = {
+                "run_id": self.run_id,
+                "sequence": self.sequence + 1,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "type": kind,
+                "data": data,
+            }
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event) + "\n")
+            self.sequence += 1
+
+    def on_tool_start(self, serialized, input_str, *, run_id, **kwargs):
+        self.emit("tool.started", name=serialized["name"], tool_run_id=str(run_id))
+
+    def on_tool_end(self, output, *, run_id, **kwargs):
+        self.emit("tool.completed", tool_run_id=str(run_id),
+                  status=getattr(output, "status", "success"))
+
+    def on_tool_error(self, error, *, run_id, **kwargs):
+        self.emit("tool.failed", tool_run_id=str(run_id))
+
+
 class CodingLoopState(TypedDict):
     phase: str
 
@@ -148,19 +195,27 @@ def run_coding_loop(
     """Advance durable phases. Each node publishes its result and next phase together."""
     if run.stop_reason != "running":
         return run
+    events = RunEvents(output)
+    events.emit("run.resumed" if events.sequence else "run.started", phase=run.phase or "baseline")
     repairable = (Outcome.CHECK_FAILED, Outcome.APPLY_FAILED)
 
     def advance(phase: str, stop_reason: str = "running") -> dict:
         run.phase = phase
         run.stop_reason = stop_reason
         save_run(output, run)
+        if phase == "done":
+            events.emit("run.completed", stop_reason=stop_reason, accepted_diff=run.accepted_diff)
+        elif phase == "verify" and not run.candidates[-1].verification:
+            events.emit("patch.generated", diff=run.candidates[-1].diff)
         return {"phase": phase}
 
     def baseline(state: CodingLoopState) -> dict:
         if baseline_check is None:
             return advance("edit")
+        events.emit("baseline.started")
         prior = run.baseline
         result = run.baseline = baseline_check()
+        events.emit("baseline.completed", outcome=result.outcome)
         if result.outcome == Outcome.RUNNER_INTERRUPTED and prior is None:
             return advance("baseline")
         if result.outcome == Outcome.CHECK_FAILED:
@@ -169,6 +224,7 @@ def run_coding_loop(
         return advance("done", reason)
 
     def edit(state: CodingLoopState) -> dict:
+        events.emit("repair.started" if run.candidates else "agent.started")
         # Replay only published edits after an interruption during a model turn.
         reset = read_candidate(output, run) if run.candidates else b""
         run_git(workspace, "reset", "--hard", run.base_commit, check=True)
@@ -215,7 +271,9 @@ def run_coding_loop(
         return advance("verify")
 
     def verify_candidate(state: CodingLoopState) -> dict:
+        events.emit("verification.started", diff=run.candidates[-1].diff)
         result = verify(read_candidate(output, run))
+        events.emit("verification.completed", outcome=result.outcome)
         candidate = run.candidates[-1]
         candidate.verification.append(result)
         if result.outcome == Outcome.PASSED:
@@ -243,7 +301,11 @@ def run_coding_loop(
     routes = ["baseline", "edit", "verify", END]
     for node in (START, "baseline", "edit", "verify"):
         graph.add_conditional_edges(node, route, routes)
-    graph.compile().invoke({"phase": run.phase or "baseline"})
+    try:
+        graph.compile().invoke({"phase": run.phase or "baseline"}, config={"callbacks": [events]})
+    except KeyboardInterrupt:
+        events.emit("run.interrupted", phase=run.phase)
+        raise
     return run
 
 

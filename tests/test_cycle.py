@@ -215,6 +215,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                                    regression=["bash", "check.sh"], timeout=20)
                 self.assertTrue(first.verified_tool)
                 self.assertEqual(load_run(output).phase, "verify")
+                log = output / "events.jsonl"
+                original = log.read_bytes()
+                self.assertIn(b'"patch.generated"', original)
+                with log.open("ab") as stream:
+                    stream.write(b'{"sequence":')
                 acceptance.unlink()
 
                 with self.assertRaises(KeyboardInterrupt):
@@ -231,6 +236,20 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 self.assertIn((5, False), seen)
                 self.assertIn((10, False), seen)
                 self.assertEqual(resume_repository(output=output), verified)
+                self.assertTrue(log.read_bytes().startswith(original))
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(len({e["run_id"] for e in events}), 1)
+                self.assertEqual([e["sequence"] for e in events], list(range(1, len(events) + 1)))
+                kinds = [e["type"] for e in events]
+                self.assertEqual(kinds[0], "run.started")
+                self.assertEqual(kinds.count("run.resumed"), 2)
+                self.assertEqual(kinds.count("tool.started"), 4)
+                self.assertEqual(kinds.count("tool.completed"), 4)
+                self.assertEqual(kinds.count("patch.generated"), 2)
+                self.assertEqual(kinds.count("run.completed"), 1)
+                self.assertEqual(kinds[-1], "run.completed")
+                self.assertEqual(events[-1]["data"]["accepted_diff"], verified.accepted_diff)
+                self.assertNotIn("Set limit to 10", log.read_text())
                 traces = [
                     json.loads(path.read_text()) for path in output.glob("tools-*.json")
                 ]

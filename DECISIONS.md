@@ -330,3 +330,61 @@ Rule: if I can't fill in "Why" in my own words, I don't understand it yet.
 - **DECISION:** Record tool call names, IDs, and statuses plus bounded check output — provides a debugging record with predictable retained output — persist the complete prompt and conversation transcript.
 - **DECISION:** Keep one model repair and one candidate verifier retry — bounds calls and distinguishes failed assertions from interruptions — retry both indefinitely or apply a single shared budget.
 - **DECISION:** Keep compatibility for older pending-candidate runs — they already have a recorded diff and base commit — require all historical runs to be regenerated with the new workspace settings.
+
+### Workspace execution events
+
+- **DECISION:** Append one JSON object per line to `events.jsonl` so observers can follow a run with `tail -F` without polling the full snapshot. Each event has a stable `run_id`, a one-based `sequence`, a UTC `timestamp`, a `type`, and a `data` object.
+- **DECISION:** Keep `run.json` authoritative for recovery. The two files are written separately, so a crash can leave gaps in the observed lifecycle. Resume discards an unfinished trailing line and continues the last complete sequence. One process owns each output directory and a lock orders concurrent tool callbacks.
+- **DECISION:** Record tool names, callback IDs and statuses. Keep prompts, arguments, tool output and exception text out of the timeline. Check `outcome` on completed checks and `stop_reason` on completed runs to determine success.
+
+### Local execution API
+
+- **DECISION:** Use a single FastAPI process and up to four concurrent CLI subprocesses. The server owns repository and regression settings. Only trusted local users should have access. Subprocesses share host permissions. Live monitors end on restart and workers may outlive the server. Output files remain on disk.
+- **DECISION:** Use the same UUID for the URL, directory and runtime timeline. SSE replays complete records after Last-Event-ID and follows the file every 200 ms. Close the browser EventSource on worker.exit, including when setup fails before run.started. Worker diagnostics live at runs/<id>.log.
+
+With Docker, the verifier image and Ollama ready, run from the Patch checkout using a trusted target and a regression command supported by the image.
+
+```sh
+PATCH_REPO=/absolute/path/to/repo PATCH_REGRESSION='python -m unittest discover' \
+  uv run --with langgraph --with uvicorn uvicorn patch_harness.api:create_app --factory --host 127.0.0.1
+```
+
+From another terminal, submit a task and follow it.
+
+```sh
+url=http://127.0.0.1:8000/runs
+id=$(curl -fsS "$url" --json '{"task":"Fix the failing pagination test"}' | python -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')
+curl -N "$url/$id/events"
+curl "$url/$id"
+```
+
+### Persistent run history
+
+- **DECISION:** Store new API submissions in `PATCH_RUNS/runs.sqlite3` (default `runs/runs.sqlite3`). Keep this directory private because it contains task text and logs. The CLI still owns `run.json` and the event log. Older directories are not imported.
+- **DECISION:** Commit each transition separately. Insert `starting` before launch, record `running` and the PID after spawn, then have a background monitor save `succeeded` or `failed` after exit. SQLite writes run in threads so waiting for a database lock does not block the event loop.
+- **DECISION:** Use one API instance per registry. Reconcile unfinished runs at startup before accepting requests. Completed timelines support replay.
+- Retrieve newest submissions first with `GET /runs?limit=50&offset=0` (maximum 100 per page). Use `GET /runs/{run_id}` for the latest runtime snapshot alongside the registry record.
+
+### Local worker recovery
+
+- **DECISION:** On Linux, acquire an exclusive flock on a dedicated per-run file before spawn. Pass its descriptor to the worker in a separate session. The API closes its copy after spawn. Keep lock files in place because replacing a locked inode would invalidate the check.
+- **DECISION:** A busy lock reserves a worker slot and enables SSE after restart. Check it every 200 ms until released. A restarted API cannot wait on a former child or infer identity from a PID, so recovery only signals a verified worker with a pending cancellation and never relaunches it.
+- **DECISION:** When the lock is free, use a completed run.json to classify the coding outcome. Leave exit_code and finished_at null because the original process exit was unobserved. Missing or incomplete results stay unknown. Workers launched before lock support cannot be tracked live. Use local storage with flock support.
+
+### Run cancellation
+
+- **DECISION:** POST /runs/{run_id}/cancel returns 202 for an accepted or repeated cancellation, 404 for a missing run and 409 for other inactive or mismatched runs. Read the final status via GET after worker.exit. SQLite records cancelling and then cancelled. The coding snapshot retains the last checkpoint.
+- **DECISION:** Require Linux 6.9+ process-group pidfd signalling and readable /proc. Check the session leader, run environment and lock before signalling. Unsupported signalling returns 503. Never fall back to a numeric PID. SIGTERM gives the group two seconds to exit before SIGKILL. Detached descendants and Docker daemon workloads need separate cleanup.
+- **DECISION:** On restart retry a pending cancellation when its worker can still be verified. A released lock permits finalizing the cancellation but does not establish the original exit code.
+
+### Execution timeouts
+
+- **DECISION:** Accept an optional integer `timeout_seconds` from 1 through 86400 on POST /runs. Omission or null leaves the run unlimited. A nullable SQLite column preserves existing history. The budget starts at worker launch and covers the whole run, including checks and repairs.
+- **DECISION:** Subtract elapsed UTC time from the original budget on startup. A live API uses an asyncio timer. A stopped API cannot enforce deadlines, so overdue active workers receive a stop request on recovery. Enforcement requires the same Linux signal support and identity checks as cancellation.
+- **DECISION:** Serialize stop requests with the cancellation lock. The first accepted reason wins. Expiry moves through timing_out to timed_out after exit. Allow the same two-second grace period as manual cancellation. GET /runs/{run_id} distinguishes these outcomes even when the OS exit code is identical.
+
+### Persistent FIFO queue
+
+- **DECISION:** POST /runs saves each task as queued. When four workers are active, HTTP 202 still returns a run ID. GET /runs/{run_id} shows queued with null pid and started_at. The timeout begins at worker start. POST /runs/{run_id}/cancel can cancel a waiting task without launching it. SSE stays connected while the task waits.
+- **DECISION:** One API process owns scheduling. At startup, recover active workers first. On submission and slot release, fill available capacity in insertion order. SQLite UPDATE RETURNING (SQLite 3.35+) claims the oldest queued row as starting in one statement. A failed launch frees capacity for the next row. A crash after claiming but before launching can leave an unknown run. Do not automatically replay ambiguous work.
+- **DECISION:** Store a fingerprint of the resolved repository path and regression command. Fail queued tasks if these settings change before dispatch. Workers check out HEAD at launch. The queue has no configured length limit and is intended for trusted local clients.
