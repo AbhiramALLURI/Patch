@@ -248,11 +248,15 @@ def run_coding_loop(
             for call in message.tool_calls
         ]
         returned = {
-            message.tool_call_id: message.status
+            message.tool_call_id: message
             for message in result.messages if isinstance(message, ToolMessage)
         }
         for call in calls:
-            call["status"] = returned.get(call["id"], "skipped")
+            response = returned.get(call["id"])
+            call["status"] = response.status if response else "skipped"
+            if response and response.status == "error" and isinstance(response.content, str):
+                detail = response.content
+                call["error"] = detail[:2048] + ("…" if len(detail) > 2048 else "")
         trace = output / f"tools-{len(run.candidates) + 1}-{uuid4().hex[:12]}.json"
         trace.write_text(json.dumps(calls, indent=2) + "\n", encoding="utf-8")
         diff = result.candidate_diff
