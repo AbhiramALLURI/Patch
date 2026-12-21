@@ -286,7 +286,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         ])
                     return AIMessage(content="Edit rejected")
                 return AIMessage(content="", tool_calls=[
-                    {"name": "apply_patch", "args": {"patch": "invalid diff\n"}, "id": "edit"}
+                    {"name": "apply_patch", "args": {"patch": "diff --git a/app.py b/app.py\ninvalid diff\n"}, "id": "edit"}
                 ])
 
             def verify(diff):
@@ -306,7 +306,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 self.assertEqual(trace[0]["status"], "error")
                 self.assertIn("Git could not complete the edit", trace[0]["error"])
                 if enabled == "1":
-                    self.assertEqual(trace[0]["patch_input"], "invalid diff\n")
+                    self.assertEqual(trace[0]["patch_input"], "diff --git a/app.py b/app.py\ninvalid diff\n")
                     self.assertEqual(trace[1]["tool_input"], {"path": "missing.py"})
                 else:
                     self.assertNotIn("patch_input", trace[0])
@@ -314,3 +314,104 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 events = (output / "events.jsonl").read_text()
                 self.assertNotIn("Git could not complete the edit", events)
                 self.assertNotIn("invalid diff", events)
+
+    def test_exact_replacement_recovers_empty_reply_and_verifies_candidate(self):
+        from langchain_core.messages import AIMessage
+        from patch_harness.coding_runtime import run_coding_loop
+        from patch_harness.demo import git
+        from patch_harness.run import Run, Verification
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            git(workspace, "init", check=True)
+            source = workspace / "app.py"
+            source.write_text("limit = 0")
+            git(workspace, "add", "app.py", check=True)
+            git(workspace, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "-m", "Baseline", check=True)
+            commit = git(workspace, "rev-parse", "HEAD", check=True).stdout.decode().strip()
+            output = workspace / "output"
+            output.mkdir()
+
+            replies = iter([
+                AIMessage(content=""),
+                AIMessage(content="", tool_calls=[
+                    {"name": "replace_text", "args": {
+                        "path": "app.py", "old_text": "limit = 0", "new_text": "limit = 10",
+                    }, "id": "edit"},
+                ]),
+                AIMessage(content="", tool_calls=[
+                    {"name": "read_file", "args": {"path": "app.py"}, "id": "read"},
+                ]),
+                AIMessage(content="Updated limit"),
+            ])
+
+            def model(messages, tools):
+                if getattr(messages[-1], "name", None) == "read_file":
+                    self.assertEqual(messages[-1].content, "limit = 10")
+                return next(replies)
+
+            def verify(diff):
+                self.assertIn(b"+limit = 10\n\\ No newline at end of file", diff)
+                return Verification(Outcome.PASSED, "test passed")
+
+            run = run_coding_loop(
+                workspace=workspace, output=output, run=Run(commit, "Update limit", phase="edit"),
+                model=model, verify=verify, baseline_check=None,
+            )
+            self.assertEqual(run.accepted_diff, "candidate-1.diff")
+
+    def test_replacement_rejects_nonunique_or_outside_paths(self):
+        from langchain_core.tools import ToolException
+
+        from patch_harness.coding_runtime import workspace_edit_tool, workspace_replace_tool
+        from patch_harness.demo import git
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            git(workspace, "init", check=True)
+            source = workspace / "app.py"
+            source.write_text("aaa\n")
+            git(workspace, "add", "app.py", check=True)
+            replace = workspace_replace_tool(workspace, workspace_edit_tool(workspace))
+            for path, old_text in (("app.py", "aa"), ("app.py", "missing"), ("../app.py", "aaa")):
+                with self.subTest(path=path, old_text=old_text), self.assertRaises(ToolException):
+                    replace.invoke({"path": path, "old_text": old_text, "new_text": "b"})
+            self.assertEqual(source.read_text(), "aaa\n")
+
+    def test_repeated_tool_calls_stop_before_turn_limit(self):
+        from langchain_core.messages import AIMessage
+        from patch_harness.coding_runtime import run_coding_loop
+        from patch_harness.demo import git
+        from patch_harness.run import Run
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            git(workspace, "init", check=True)
+            git(workspace, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                "commit", "--allow-empty", "-m", "Baseline", check=True)
+            commit = git(workspace, "rev-parse", "HEAD", check=True).stdout.decode().strip()
+            output = workspace / "output"
+            output.mkdir()
+            turns = 0
+
+            def model(messages, tools):
+                nonlocal turns
+                turns += 1
+                if turns == 4:
+                    self.assertIn("already ran twice", messages[-1].content)
+                return AIMessage(content="", tool_calls=[
+                    {"name": "read_file", "args": {"path": "missing.py"}, "id": str(turns)},
+                ])
+
+            def verify(diff):
+                self.fail("No staged candidate")
+
+            run = run_coding_loop(
+                workspace=workspace, output=output, run=Run(commit, "Update file", phase="edit"),
+                model=model, verify=verify, baseline_check=None,
+            )
+            self.assertEqual(run.stop_reason, "repeated_tool_calls")
+            self.assertEqual(turns, 4)
+            events = [json.loads(line)["type"] for line in (output / "events.jsonl").read_text().splitlines()]
+            self.assertEqual(events.count("tool.started"), 2)

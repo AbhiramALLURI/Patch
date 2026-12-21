@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from difflib import unified_diff
 from hashlib import sha256
 import json
 import os
@@ -33,14 +34,19 @@ MAX_TOOL_CALLS_PER_TURN = 3
 MAX_PATCH_BYTES = 128 * 1024
 
 
+ConversationReason = Literal["answered", "model_turn_limit", "repeated_tool_calls"]
+
+
 class RuntimeState(MessagesState):
     model_turns: int
+    retried_empty_reply: bool
+    repeated_batch: int
 
 
 @dataclass
 class DiscoveryResult:
     commit: str
-    reason: Literal["answered", "model_turn_limit"]
+    reason: ConversationReason
     files_read: tuple[str, ...]
     messages: list[BaseMessage]
 
@@ -62,6 +68,8 @@ def workspace_edit_tool(workspace: Path) -> BaseTool:
         if not data.strip() or len(data) > MAX_PATCH_BYTES:
             raise ToolException(f"Provide a nonempty patch of at most {MAX_PATCH_BYTES} bytes")
 
+        if not patch.startswith(("diff --git ", "--- ")):
+            raise ToolException("Pass the raw unified diff text in patch, or use replace_text for an existing file")
         try:
             paths = apply_workspace_patch(workspace, data)
         except subprocess.CalledProcessError as exc:
@@ -74,13 +82,60 @@ def workspace_edit_tool(workspace: Path) -> BaseTool:
     return apply_patch
 
 
+def workspace_replace_tool(workspace: Path, apply_patch: BaseTool) -> BaseTool:
+    @tool
+    def replace_text(path: str, old_text: str, new_text: str) -> str:
+        """Replace one exact text span in a tracked file. Read it first and copy old_text verbatim."""
+        relative = PurePosixPath(path)
+        if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                or any(ord(char) < 32 for char in path) or any(char in path for char in '"\\')):
+            raise ToolException("Provide a plain repository-relative file path")
+        if len(new_text) > MAX_PATCH_BYTES:
+            raise ToolException(f"Replacement exceeds the {MAX_PATCH_BYTES}-character limit")
+        if not old_text or old_text == new_text or "\x00" in old_text + new_text:
+            raise ToolException("Provide nonempty old_text and a different text replacement")
+        path = relative.as_posix()
+        try:
+            entry = run_git(workspace, "--literal-pathspecs", "ls-files", "--stage", "-z",
+                            "--", path, check=True).stdout
+            if entry.count(b"\x00") != 1:
+                raise ToolException("Path must name one tracked file")
+            metadata, filename = entry[:-1].split(b"\t", 1)
+            mode, oid, stage = metadata.split()
+            if mode not in (b"100644", b"100755") or stage != b"0" or filename != os.fsencode(path):
+                raise ToolException("Path must name a tracked regular file")
+            blob = oid.decode("ascii")
+            if int(run_git(workspace, "cat-file", "-s", blob, check=True).stdout) > MAX_FILE_BYTES:
+                raise ToolException(f"File exceeds the {MAX_FILE_BYTES}-byte limit")
+            before = run_git(workspace, "cat-file", "blob", blob, check=True).stdout.decode("utf-8")
+        except (UnicodeDecodeError, subprocess.SubprocessError) as exc:
+            raise ToolException("Could not read a tracked UTF-8 file from the index") from exc
+        if "\x00" in before:
+            raise ToolException("File must contain UTF-8 text")
+        start = before.find(old_text)
+        if start < 0 or before.find(old_text, start + 1) >= 0:
+            raise ToolException("old_text must match exactly once. Read the file and copy a unique span.")
+        after = before[:start] + new_text + before[start + len(old_text):]
+        # Split only on LF so CRLF and a missing final newline survive the edit.
+        def lines(value: str) -> list[str]:
+            parts = value.split("\n")
+            return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+        diff = unified_diff(lines(before), lines(after), f"a/{path}\t", f"b/{path}\t")
+        patch = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                        for line in diff)
+        return apply_patch.invoke({"patch": patch})
+
+    return replace_text
+
+
 def run_read_only(
     repository: Path,
     task: str,
     model: Callable[[list[BaseMessage], Sequence[BaseTool]], AIMessage],
     *,
     max_model_turns: int = 5,
-) -> tuple[Literal["answered", "model_turn_limit"], list[BaseMessage]]:
+) -> tuple[ConversationReason, list[BaseMessage]]:
     """Return the stop reason and transcript for one bounded coding attempt."""
     result = discover_repository(repository, task, model, max_model_turns=max_model_turns)
     return result.reason, result.messages
@@ -278,7 +333,7 @@ def run_coding_loop(
             reply = result.messages[-1].content
             run.summary = reply if isinstance(reply, str) else None
         if not diff:
-            reason = "model_turn_limit" if result.reason == "model_turn_limit" else Outcome.NO_CHANGE
+            reason = Outcome.NO_CHANGE if result.reason == "answered" else result.reason
             return advance("done", reason)
         if run.candidates and sha256(diff).hexdigest() == run.candidates[-1].sha256:
             return advance("done", "repair_made_no_change")
@@ -355,7 +410,9 @@ def _run_conversation(
     if base_commit is not None and commit != base_commit:
         raise ValueError("Workspace HEAD does not match the run's starting commit")
     edit_tool = workspace_edit_tool(repository) if base_commit is not None else None
-    snapshot = git("write-tree").decode("ascii").strip() if edit_tool else commit
+    edit_tools = (workspace_replace_tool(repository, edit_tool), edit_tool) if edit_tool else ()
+    edit_names = {tool.name for tool in edit_tools}
+    snapshot = git("write-tree").decode("ascii").strip() if edit_tools else commit
 
     @tool
     def list_repository(path: str = ".", offset: int = 0) -> str:
@@ -370,7 +427,7 @@ def _run_conversation(
         try:
             output = git("ls-tree", "-z", "--full-tree", tree)
         except subprocess.CalledProcessError as exc:
-            raise ToolException("Path does not name a directory in the current snapshot") from exc
+            raise ToolException("List a directory, or omit path for the root. Use read_file for a file.") from exc
         except subprocess.TimeoutExpired as exc:
             raise ToolException("Git timed out while listing the directory") from exc
 
@@ -426,7 +483,8 @@ def _run_conversation(
                 "-m", str(MAX_SEARCH_MATCHES + 1), "-e", query, snapshot, "--", allowed_codes=(0, 1),
             )
         except subprocess.CalledProcessError as exc:
-            raise ToolException("Git could not search the current snapshot") from exc
+            detail = exc.stderr.decode("utf-8", errors="replace").strip()[:512]
+            raise ToolException(f"Git search failed: {detail}. Use list_repository to find a path.") from exc
         except subprocess.TimeoutExpired as exc:
             raise ToolException("Git timed out while searching the repository") from exc
 
@@ -463,25 +521,46 @@ def _run_conversation(
     readers = (list_repository, search_repository, read_file)
     if check is not None:
         readers = (*readers, run_check)
-    tools = (*readers, edit_tool) if edit_tool else readers
+    tools = (*readers, *edit_tools)
+
+    batch_counts: dict[str, int] = {}
 
     def ask_model(state: RuntimeState) -> dict:
         nonlocal snapshot
         latest = state["messages"][-1]
-        if edit_tool and isinstance(latest, ToolMessage) and latest.name == edit_tool.name:
+        if isinstance(latest, ToolMessage) and latest.name in edit_names and latest.status == "success":
             # Publish a single staged snapshot before any subsequent read batch starts.
-            snapshot = git("write-tree").decode("ascii").strip()
+            updated_snapshot = git("write-tree").decode("ascii").strip()
+            if updated_snapshot != snapshot:
+                batch_counts.clear()
+            snapshot = updated_snapshot
         reply = model(state["messages"], tools)
         if reply.invalid_tool_calls:
             raise ValueError("The model returned an invalid tool call")
-        return {"messages": [reply], "model_turns": state["model_turns"] + 1}
+        count = 0
+        if edit_tools and reply.tool_calls:
+            # Call IDs change on each attempt. Compare tool names and arguments instead.
+            key = json.dumps([(call["name"], call["args"]) for call in reply.tool_calls],
+                             sort_keys=True)
+            count = batch_counts[key] = batch_counts.get(key, 0) + 1
+        return {"messages": [reply], "model_turns": state["model_turns"] + 1,
+                "repeated_batch": count}
 
-    def next_node(state: RuntimeState) -> Literal["tools", "edit", "reject_batch", "__end__"]:
+    def next_node(state: RuntimeState) -> Literal["tools", "edit", "reject_batch", "retry_empty", "__end__"]:
         reply = state["messages"][-1]
         # Process tool requests only when a model turn remains to consume the results.
-        if not isinstance(reply, AIMessage) or not reply.tool_calls or state["model_turns"] >= max_model_turns:
+        if not isinstance(reply, AIMessage) or state["model_turns"] >= max_model_turns:
             return END
-        if edit_tool and any(call["name"] == edit_tool.name for call in reply.tool_calls):
+        if not reply.tool_calls:
+            if edit_tools and isinstance(reply.content, str) and not reply.content.strip() \
+                    and not state.get("retried_empty_reply"):
+                return "retry_empty"
+            return END
+        if state.get("repeated_batch", 0) >= 4:
+            return END
+        if state.get("repeated_batch", 0) == 3:
+            return "reject_batch"
+        if any(call["name"] in edit_names for call in reply.tool_calls):
             return "edit" if len(reply.tool_calls) == 1 else "reject_batch"
         if len(reply.tool_calls) > MAX_TOOL_CALLS_PER_TURN:
             return "reject_batch"
@@ -490,8 +569,11 @@ def _run_conversation(
     def reject_batch(state: RuntimeState) -> dict:
         reply = cast(AIMessage, state["messages"][-1])
         detail = f"Retry with at most {MAX_TOOL_CALLS_PER_TURN} tool calls in one turn."
-        if edit_tool and any(call["name"] == edit_tool.name for call in reply.tool_calls):
-            detail = "Retry apply_patch on its own turn so later reads see the applied result."
+        if any(call["name"] in edit_names for call in reply.tool_calls):
+            detail = "Retry the edit alone so later reads see the staged result."
+        if state.get("repeated_batch", 0) == 3:
+            detail = ("This request already ran twice against the same staged snapshot. "
+                      "Read a different file, change the tool arguments, or explain what blocked the edit.")
         # Answer every call ID so the model can continue with a complete tool transcript.
         return {"messages": [
             ToolMessage(
@@ -501,12 +583,23 @@ def _run_conversation(
             for call in reply.tool_calls
         ]}
 
+    def retry_empty(state: RuntimeState) -> dict:
+        return {
+            "retried_empty_reply": True,
+            "messages": [HumanMessage(content=(
+                "Your last reply was empty. Continue the task using the available tools, "
+                "or explain what prevents you from completing it."
+            ))],
+        }
+
     graph = StateGraph(RuntimeState)
     graph.add_node("model", ask_model)
     graph.add_node("tools", ToolNode(readers, handle_tool_errors=(ToolException,)))
-    routes = ["tools", "reject_batch", END]
-    if edit_tool:
-        graph.add_node("edit", ToolNode([edit_tool], handle_tool_errors=(ToolException,)))
+    routes = ["tools", "reject_batch", "retry_empty", END]
+    graph.add_node("retry_empty", retry_empty)
+    graph.add_edge("retry_empty", "model")
+    if edit_tools:
+        graph.add_node("edit", ToolNode(edit_tools, handle_tool_errors=(ToolException,)))
         graph.add_edge("edit", "model")
         routes.append("edit")
     graph.add_node("reject_batch", reject_batch)
@@ -518,8 +611,9 @@ def _run_conversation(
     goal = "Answer the task using evidence from the repository. "
     if edit_tool:
         goal = (
-            "Implement the requested change in the run workspace. Inspect the code, then use apply_patch "
-            "with a Git unified diff to edit files. Call apply_patch on a turn by itself. "
+            "Implement the task in the run workspace. If the task names a file, read it directly. "
+            "Prefer replace_text for existing files: pass path, old_text copied verbatim from read_file, "
+            "and new_text. Use apply_patch for raw unified diffs. Send edits one at a time. "
             "Reads after an edit show the staged files. Summarize the changes when finished. "
         )
     if check is not None:
@@ -532,7 +626,7 @@ def _run_conversation(
                     f"You may issue up to {MAX_TOOL_CALLS_PER_TURN} independent tool calls per turn. "
                     "If one call needs the result of another, wait until the next turn to issue it. "
                     "Use list_repository when you need to understand the layout or find a starting directory. "
-                    "search_repository matches exact text. Search for one likely code identifier, "
+                    "search_repository searches file contents. Use read_file for known filenames. Search for one identifier, "
                     "route, or short code fragment. Translate phrases into code spelling when useful "
                     "(for example, 'request timeout' suggests 'request_timeout' or 'timeout'). "
                     "If a search returns no matches, try a shorter term or a different code spelling. "
@@ -548,9 +642,10 @@ def _run_conversation(
     )
     messages = result["messages"]
     last_reply = messages[-1]
-    reason: Literal["answered", "model_turn_limit"] = "answered"
+    reason: ConversationReason = "answered"
     if isinstance(last_reply, AIMessage) and last_reply.tool_calls:
-        reason = "model_turn_limit"
+        reason = ("repeated_tool_calls" if result.get("repeated_batch", 0) >= 4
+                  else "model_turn_limit")
 
     # Search matches and pending requests do not prove the model saw the file.
     successful_reads = {

@@ -392,3 +392,11 @@ curl "$url/$id"
 - **DECISION:** Save a bounded tool error message in the local tool trace when a tool returns a text error. This preserves Git rejection details without adding full tool responses to the live event stream.
 
 - **DECISION:** Enable local rejected-patch input capture with `PATCH_DEBUG_PATCH_INPUT=1`. The tool trace stores the patch alongside its error. Oversized input is capped at the edit limit and marked as truncated. Patch text can contain source code.
+
+### Coding tool reliability
+
+- **DECISION:** Prefer replace_text for precise edits to existing tracked UTF-8 files. Read the staged blob and require one exact match before generating a unified diff. Apply that diff through the same git apply --index path used by apply_patch, then verify the exported candidate in Docker.
+- **DECISION:** Route both edit tools through a single-call edit step and refresh the staged snapshot after a successful edit. Explain how to recover when a model sends a filename to directory listing or a command-line flag to apply_patch.
+- **DECISION:** Retry one empty model reply in workspace mode within the existing model turn limit. A second empty reply can end the run and any staged candidate still goes through verification.
+
+- **DECISION:** In workspace mode allow two identical tool batches per staged snapshot. The third receives feedback without executing, and the fourth stops with repeated_tool_calls. A changed staged snapshot resets the counts. A staged diff still goes through candidate verification after a stop.
